@@ -27,6 +27,7 @@ from multi_account import (
     normalize_cookie,
     protect_secret,
     redact_launch_uri,
+    send_discord_webhook,
     unprotect_secret,
 )
 from watchdog_core import (
@@ -35,9 +36,11 @@ from watchdog_core import (
     MultiWatchdogController,
     WatchdogController,
     build_launch_uri,
+    clear_roblox_shared_cookies,
     extract_private_server_code,
     find_latest_roblox_log,
     find_roblox_player_exe,
+    launch_roblox_protocol,
     launch_roblox_uri,
     load_config,
     parse_target_override,
@@ -1315,6 +1318,453 @@ class WebServerApiTests(unittest.TestCase):
                 self.assertEqual(len(del_res["state"]["accounts"]), 1)
             finally:
                 srv.stop()
+
+
+class RainbloxV2Tests(unittest.TestCase):
+    def test_fetch_game_info_and_discord_webhook(self) -> None:
+        def fake_opener(req, timeout=10.0):
+            u = req.full_url
+            if "/places/2753915549/universe" in u:
+                return _FakeHTTPResponse(json.dumps({"universeId": 994732206}).encode("utf-8"))
+            if "games.roblox.com/v1/games" in u:
+                return _FakeHTTPResponse(json.dumps({"data": [{"id": 994732206, "name": "Blox Fruits"}]}).encode("utf-8"))
+            if "thumbnails.roblox.com/v1/games/icons" in u:
+                return _FakeHTTPResponse(
+                    json.dumps({"data": [{"state": "Completed", "imageUrl": "https://tr.rbxcdn.com/bf.png"}]}).encode(
+                        "utf-8"
+                    )
+                )
+            if "discord.com/api/webhooks/" in u:
+                return _FakeHTTPResponse(b"", status=204)
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        client = RobloxAuthClient(opener=fake_opener)
+        info = client.fetch_game_info("2753915549")
+        self.assertEqual(info["name"], "Blox Fruits")
+        self.assertEqual(info["universe_id"], "994732206")
+        self.assertEqual(info["icon_url"], "https://tr.rbxcdn.com/bf.png")
+
+        ok_bad, _ = send_discord_webhook("https://example.com/hook", "t", "d", opener=fake_opener)
+        self.assertFalse(ok_bad)
+        ok_good, err = send_discord_webhook(
+            "https://discord.com/api/webhooks/123/abc", "Alert", "Body", opener=fake_opener
+        )
+        self.assertTrue(ok_good, err)
+
+    def test_per_account_games_join_modes_timing_max_retries_and_periodic_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            clock = FakeClock(start=100.0)
+            live_pids: list[int] = []
+            launches: list[tuple[str, int]] = []
+            webhooks: list[tuple[str, str]] = []
+
+            class FakeAuth:
+                def fetch_auth_ticket(self, cookie: str) -> str:
+                    return f"TKT_{cookie}"
+
+                def resolve_share_link(self, _cookie: str, _code: str) -> tuple[str, str]:
+                    return "", ""
+
+            def fake_launch(uri: str) -> int:
+                pid = 8100 + len(launches) + 1
+                launches.append((uri, pid))
+                live_pids.append(pid)
+                btid = uri.split("browsertrackerid:", 1)[1].split("+", 1)[0]
+                pl = urllib.parse.unquote(uri.split("placelauncherurl:", 1)[1].split("+browsertrackerid:", 1)[0])
+                place = pl.split("placeId=", 1)[1].split("&", 1)[0]
+                uid = "101" if "TKT_a1" in uri else ("102" if "TKT_a2" in uri else "103")
+                log_file = log_dir / f"0.749.0_20261208T12000{len(launches)}Z_Player_{pid}_last.log"
+                log_file.write_text(
+                    f"[FLog::LogWin32BTId] websiteBTId is {btid}\n"
+                    f"[FLog::LogWin32BTId] cookie Engine => Native set RBXEventTrackerV2 as rbxuid={uid}&browserid={btid}\n"
+                    f"! Joining game 'g' place {place} at 1.2.3.4\n"
+                    "[DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n",
+                    encoding="utf-8",
+                )
+                return pid
+
+            def fake_kill(pid: int) -> tuple[bool, str]:
+                if pid in live_pids:
+                    live_pids.remove(pid)
+                return True, ""
+
+            a1 = AccountProfile(
+                account_id="a1",
+                username="BF_User",
+                user_id="101",
+                encrypted_cookie="e1",
+                game_preset_id="preset_bf",
+                join_mode="public",
+                disconnect_grace_sec=5,
+                relaunch_cooldown_sec=10,
+                max_retries=2,
+            )
+            a2 = AccountProfile(
+                account_id="a2",
+                username="AA_VIP",
+                user_id="102",
+                encrypted_cookie="e2",
+                place_id="8304191830",
+                join_mode="private",
+                private_server_url="VIPSECRET123",
+                disconnect_grace_sec=20,
+                periodic_restart_min=10,
+            )
+            a3 = AccountProfile(
+                account_id="a3",
+                username="JobUser",
+                user_id="103",
+                encrypted_cookie="e3",
+                place_id="9999999",
+                join_mode="job",
+                job_id="job-uuid-abc",
+            )
+
+            cfg = {
+                "place_id": "8304191830",
+                "private_server_url": "GLOBAL_VIP",
+                "disconnect_grace_sec": 12,
+                "launch_stagger_sec": 0,
+                "discord_webhook_url": "https://discord.com/api/webhooks/1/2",
+                "game_presets": [
+                    {"preset_id": "preset_bf", "name": "Blox Fruits", "place_id": "2753915549", "private_server_url": "PRESET_VIP"}
+                ],
+            }
+            guard = MultiInstanceGuard(mutex_name=f"ROBLOX_V2_{uuid.uuid4().hex}")
+            try:
+                ctrl = MultiWatchdogController(
+                    cfg,
+                    [a1, a2, a3],
+                    auth_client=FakeAuth(),  # type: ignore[arg-type]
+                    cookie_getter=lambda p: p.account_id,
+                    multi_guard=guard,
+                    log_dir=log_dir,
+                    get_pids_fn=lambda: list(live_pids),
+                    kill_pid_fn=fake_kill,
+                    launch_protocol_fn=fake_launch,
+                    internet_fn=lambda: True,
+                    webhook_fn=lambda _u, title, desc, _c: webhooks.append((title, desc)),
+                    clock_fn=clock,
+                    post_kill_delay_sec=0.0,
+                )
+
+                # Initial launch: each account uses its own game & join mode
+                snap = ctrl.step()
+                self.assertEqual(len(launches), 3)
+                pls = [urllib.parse.unquote(u.split("placelauncherurl:", 1)[1].split("+browsertrackerid:", 1)[0]) for u, _ in launches]
+                self.assertIn("placeId=2753915549", pls[0])
+                self.assertIn("request=RequestGame", pls[0])  # public override ignored preset VIP
+                self.assertIn("placeId=8304191830", pls[1])
+                self.assertIn("linkCode=VIPSECRET123", pls[1])
+                self.assertIn("placeId=9999999", pls[2])
+                self.assertIn("gameId=job-uuid-abc", pls[2])
+
+                # Next step: all 3 IN_GAME
+                clock.advance(2.0)
+                snap = ctrl.step()
+                self.assertEqual([a.status for a in snap.accounts], ["IN_GAME", "IN_GAME", "IN_GAME"])
+
+                # Disconnect BOTH a1 (grace 5s) and a2 (grace 20s)
+                for idx in (0, 1):
+                    with open(log_dir / snap.accounts[idx].log_file, "a", encoding="utf-8") as fh:
+                        fh.write("[FLog::Network] Sending disconnect with reason: 277\n")
+
+                ctrl.step()
+                clock.advance(10.0)
+                snap = ctrl.step()
+                # a1 relaunched (grace 5s & cooldown 10s elapsed), a2 still DISCONNECTED (grace 20s not elapsed)
+                self.assertEqual(snap.accounts[0].status, "LAUNCHING")
+                self.assertEqual(snap.accounts[1].status, "DISCONNECTED")
+
+                # Force a1 crash twice more without recovering IN_GAME -> hits max_retries=2 -> auto-pauses DISABLED
+                live_pids.remove(snap.accounts[0].pid)  # crash #2 (consecutive_failures was 1 -> triggers 2nd auto relaunch)
+                clock.advance(15.0)
+                snap = ctrl.step()
+                self.assertEqual(snap.accounts[0].status, "LAUNCHING")
+
+                live_pids.remove(snap.accounts[0].pid)  # crash #3 -> consecutive_failures == 2 == max_retries -> DISABLED
+                clock.advance(15.0)
+                snap = ctrl.step()
+                self.assertEqual(snap.accounts[0].status, "DISABLED")
+                self.assertFalse(a1.enabled)
+                self.assertTrue(any("Auto-Paused" in t for t, _ in webhooks))
+
+                # Reconnect a2 once its 45s default cooldown elapses, then settle into IN_GAME before periodic restart
+                clock.advance(5.0)
+                ctrl.step()
+                clock.advance(2.0)
+                snap = ctrl.step()
+                self.assertEqual(snap.accounts[1].status, "IN_GAME")
+                rejoins_before = snap.accounts[1].rejoin_count
+                clock.advance(605.0)
+                snap = ctrl.step()
+                self.assertEqual(snap.accounts[1].rejoin_count, rejoins_before + 1)
+            finally:
+                guard.release()
+
+    def test_web_v2_presets_wizard_export_import_and_account_policies(self) -> None:
+        helper = WebServerApiTests()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "config.json"
+            acc_path = tmp_dir / "accounts.json"
+            save_config(cfg_path, {"place_id": "8304191830", "setup_completed": False})
+
+            class FakeAuth:
+                def fetch_authenticated_user(self, _c: str) -> dict[str, str]:
+                    return {"id": "555111", "name": "V2User", "displayName": "V2 User"}
+
+                def fetch_game_info(self, pid: str) -> dict[str, str]:
+                    return {"place_id": pid, "universe_id": "994732206", "name": "Blox Fruits", "icon_url": "https://img/bf.png"}
+
+            guard = MultiInstanceGuard(mutex_name=f"ROBLOX_WEB_V2_{uuid.uuid4().hex}")
+            srv = WatchdogWebServer(
+                config_path=cfg_path,
+                accounts_path=acc_path,
+                auth_client=FakeAuth(),  # type: ignore[arg-type]
+                multi_guard=guard,
+                fetch_avatars=False,
+            )
+            url = srv.start_http()
+            try:
+                _, st0 = helper._req(f"{url}api/state")
+                self.assertTrue(st0["needs_setup"])
+                self.assertGreaterEqual(len(st0["monitors"]), 1)
+
+                # Game lookup + preset add
+                code, lk = helper._req(
+                    f"{url}api/games/lookup",
+                    method="POST",
+                    token=srv.api_token,
+                    body={"input": "https://www.roblox.com/games/2753915549/Blox-Fruits"},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(lk["game"]["name"], "Blox Fruits")
+
+                code, pr = helper._req(
+                    f"{url}api/games/presets",
+                    method="POST",
+                    token=srv.api_token,
+                    body={"name": "Blox Fruits", "place_id": "2753915549", "preset_id": "preset_bf"},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(len(pr["state"]["config"]["game_presets"]), 2)
+
+                # Complete wizard
+                code, wz = helper._req(
+                    f"{url}api/wizard/complete",
+                    method="POST",
+                    token=srv.api_token,
+                    body={
+                        "language": "en",
+                        "view_density": "compact",
+                        "accent_theme": "violet",
+                        "place_id": "2753915549",
+                        "game_name": "Blox Fruits",
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertFalse(wz["state"]["needs_setup"])
+                self.assertEqual(wz["state"]["config"]["language"], "en")
+                self.assertEqual(wz["state"]["config"]["accent_theme"], "violet")
+
+                # Add account and assign per-account policy + group_tag
+                code, acc_res = helper._req(
+                    f"{url}api/accounts",
+                    method="POST",
+                    token=srv.api_token,
+                    body={"alias": "Farm1", "cookie": "secret_v2_cookie", "group_tag": "TeamA"},
+                )
+                self.assertEqual(code, 200)
+                acc_id = acc_res["account_id"]
+
+                code, put_res = helper._req(
+                    f"{url}api/accounts/{acc_id}",
+                    method="PUT",
+                    token=srv.api_token,
+                    body={
+                        "game_preset_id": "preset_bf",
+                        "join_mode": "public",
+                        "disconnect_grace_sec": 7,
+                        "max_retries": 3,
+                        "periodic_restart_min": 120,
+                        "group_tag": "TeamA",
+                    },
+                )
+                self.assertEqual(code, 200)
+                acc_obj = put_res["state"]["accounts"][0]
+                self.assertEqual(acc_obj["game_name"], "Blox Fruits")
+                self.assertEqual(acc_obj["disconnect_grace_sec"], 7)
+                self.assertEqual(acc_obj["max_retries"], 3)
+                self.assertEqual(acc_obj["periodic_restart_min"], 120)
+                self.assertEqual(acc_obj["group_tag"], "TeamA")
+
+                # Export / Import config (never leaks cookies)
+                code, exp = helper._req(f"{url}api/config/export")
+                self.assertEqual(code, 200)
+                self.assertNotIn("secret_v2_cookie", json.dumps(exp))
+                exp["config"]["language"] = "th"
+                code, imp = helper._req(
+                    f"{url}api/config/import",
+                    method="POST",
+                    token=srv.api_token,
+                    body={"config": exp["config"]},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(imp["state"]["config"]["language"], "th")
+
+                # Webhook URL validation
+                code, _ = helper._req(
+                    f"{url}api/webhook/test",
+                    method="POST",
+                    token=srv.api_token,
+                    body={"webhook_url": "https://invalid.example.com/hook"},
+                )
+                self.assertEqual(code, 400)
+            finally:
+                srv.stop()
+
+    def test_shared_cookie_isolation_and_same_account_conflict_fast_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # 1. clear_roblox_shared_cookies removes LocalStorage/RobloxCookies.dat
+            cookie_file = tmp_dir / "Roblox" / "LocalStorage" / "RobloxCookies.dat"
+            cookie_file.parent.mkdir(parents=True, exist_ok=True)
+            cookie_file.write_text('{"CookiesVersion":"1","CookiesData":"abc"}', encoding="utf-8")
+            self.assertTrue(clear_roblox_shared_cookies(tmp_dir))
+            self.assertFalse(cookie_file.exists())
+            self.assertFalse(clear_roblox_shared_cookies(tmp_dir))
+
+            # 2. launch_roblox_protocol clears shared cookies for roblox-player: but skips roblox://
+            clear_calls: list[str] = []
+            spawned: list[list[str]] = []
+
+            class DummyProc:
+                pid = 4242
+
+            def fake_clear() -> bool:
+                clear_calls.append("cleared")
+                return True
+
+            fake_exe = tmp_dir / "RobloxPlayerBeta.exe"
+            fake_exe.write_text("", encoding="utf-8")
+            launch_roblox_protocol(
+                "roblox://experiences/start?placeId=8304191830",
+                exe_finder=lambda: fake_exe,
+                popen_fn=lambda cmd, cwd=None: (spawned.append(cmd), DummyProc())[1],
+                clear_cookies_fn=fake_clear,
+            )
+            self.assertEqual(len(clear_calls), 0)
+            launch_roblox_protocol(
+                "roblox-player:1+launchmode:play+gameinfo:TKT",
+                exe_finder=lambda: fake_exe,
+                popen_fn=lambda cmd, cwd=None: (spawned.append(cmd), DummyProc())[1],
+                clear_cookies_fn=fake_clear,
+            )
+            self.assertEqual(len(clear_calls), 1)
+            self.assertEqual(len(spawned), 2)
+
+            # 3. LogStateParser detects 273/276 another-device conflicts even during TELEPORTING
+            parser = LogStateParser(now=10.0)
+            parser.feed_line("[DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000", now=11.0)
+            parser.feed_line("UgcExperienceController: doTeleport: joinScriptUrl ...", now=12.0)
+            self.assertEqual(parser.info.state, "TELEPORTING")
+            parser.feed_line(
+                "Client has been disconnected with reason: This game has been disconnected because you have joined a game from another device",
+                now=13.0,
+            )
+            self.assertEqual(parser.info.state, "DISCONNECTED")
+            self.assertTrue(parser.info.same_account_conflict)
+
+            parser2 = LogStateParser(now=20.0)
+            parser2.feed_line("[FLog::Network] Disconnect reason received: 273", now=21.0)
+            self.assertEqual(parser2.info.state, "DISCONNECTED")
+            self.assertTrue(parser2.info.same_account_conflict)
+
+            # 4. MultiWatchdogController fast-recovers 273/276 in 3s even with disconnect_grace_sec=20
+            #    and clears shared cookies before launch & upon IN_GAME
+            log_dir = tmp_dir / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            clock = FakeClock(start=100.0)
+            live_pids: list[int] = []
+            launches: list[tuple[str, int]] = []
+            ctrl_clears: list[str] = []
+
+            class FakeAuth:
+                def fetch_auth_ticket(self, cookie: str) -> str:
+                    return f"TKT_{cookie}"
+
+                def resolve_share_link(self, _cookie: str, _code: str) -> tuple[str, str]:
+                    return "", ""
+
+            def fake_launch(uri: str) -> int:
+                pid = 9100 + len(launches) + 1
+                launches.append((uri, pid))
+                live_pids.append(pid)
+                btid = uri.split("browsertrackerid:", 1)[1].split("+", 1)[0]
+                uid = "201" if "TKT_c1" in uri else "202"
+                (log_dir / f"0.749.0_20261208T13000{len(launches)}Z_Player_{pid}_last.log").write_text(
+                    f"[FLog::LogWin32BTId] websiteBTId is {btid}\n"
+                    f"[FLog::LogWin32BTId] cookie Engine => Native set RBXEventTrackerV2 as rbxuid={uid}&browserid={btid}\n"
+                    "! Joining game 'g' place 8304191830 at 1.2.3.4\n"
+                    "[DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n",
+                    encoding="utf-8",
+                )
+                return pid
+
+            def fake_kill(pid: int) -> tuple[bool, str]:
+                if pid in live_pids:
+                    live_pids.remove(pid)
+                return True, ""
+
+            a1 = AccountProfile(account_id="c1", username="UserOne", user_id="201", encrypted_cookie="e1")
+            a2 = AccountProfile(account_id="c2", username="UserTwo", user_id="202", encrypted_cookie="e2")
+            cfg = {"place_id": "8304191830", "disconnect_grace_sec": 20, "relaunch_cooldown_sec": 10, "launch_stagger_sec": 0}
+            guard = MultiInstanceGuard(mutex_name=f"ROBLOX_C273_{uuid.uuid4().hex}")
+            try:
+                ctrl = MultiWatchdogController(
+                    cfg,
+                    [a1, a2],
+                    auth_client=FakeAuth(),  # type: ignore[arg-type]
+                    cookie_getter=lambda p: p.account_id,
+                    multi_guard=guard,
+                    log_dir=log_dir,
+                    get_pids_fn=lambda: list(live_pids),
+                    kill_pid_fn=fake_kill,
+                    launch_protocol_fn=fake_launch,
+                    clear_cookies_fn=lambda: (ctrl_clears.append("clear"), True)[1],
+                    internet_fn=lambda: True,
+                    clock_fn=clock,
+                    post_kill_delay_sec=0.0,
+                )
+                ctrl.step()
+                self.assertEqual(len(ctrl_clears), 2)  # once before each launch
+
+                clock.advance(2.0)
+                snap = ctrl.step()
+                self.assertEqual([a.status for a in snap.accounts], ["IN_GAME", "IN_GAME"])
+                clears_after_join = len(ctrl_clears)
+                self.assertEqual(clears_after_join, 3)  # cleared again when newly IN_GAME
+
+                # Write 273 conflict to a1's log only
+                with open(log_dir / snap.accounts[0].log_file, "a", encoding="utf-8") as fh:
+                    fh.write("[FLog::Network] Disconnect reason received: 273\n")
+                    fh.write(
+                        "[FLog::Network] Client has been disconnected with reason: "
+                        "Disconnected from game, possibly due to game joined from another device\n"
+                    )
+
+                ctrl.step()  # detects 273 at clock=102.0
+                # Advance 10s (past cooldown=10 and 3s 273 fast-grace, WELL BELOW disconnect_grace_sec=20)
+                clock.advance(10.0)
+                snap = ctrl.step()
+                self.assertEqual(snap.accounts[0].status, "LAUNCHING")
+                self.assertIn("273/276", snap.accounts[0].last_event)
+                self.assertEqual(snap.accounts[1].status, "IN_GAME")
+                self.assertGreater(len(ctrl_clears), clears_after_join)
+            finally:
+                guard.release()
 
 
 if __name__ == "__main__":

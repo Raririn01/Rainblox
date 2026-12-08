@@ -27,6 +27,7 @@ from multi_account import (
     build_player_protocol_uri,
     extract_private_server_code,
     redact_launch_uri,
+    send_discord_webhook,
 )
 
 try:
@@ -37,6 +38,17 @@ except ImportError:
 DEFAULT_PLACE_ID = "8304191830"
 DEFAULT_UNIVERSE_ID = "3183403065"
 DEFAULT_GAME_NAME = "Anime Adventures"
+
+DEFAULT_GAME_PRESETS: list[dict[str, str]] = [
+    {
+        "preset_id": "preset_aa",
+        "name": DEFAULT_GAME_NAME,
+        "place_id": DEFAULT_PLACE_ID,
+        "universe_id": DEFAULT_UNIVERSE_ID,
+        "icon_url": "",
+        "private_server_url": "",
+    }
+]
 
 DEFAULT_CONFIG: dict = {
     "game_name": DEFAULT_GAME_NAME,
@@ -54,6 +66,16 @@ DEFAULT_CONFIG: dict = {
     "launch_stagger_sec": 8,
     "enable_multi_instance": True,
     "auto_tile_windows": False,
+    "setup_completed": False,
+    "language": "th",
+    "view_density": "card",
+    "accent_theme": "emerald",
+    "window_layout_mode": "grid",
+    "window_width": 800,
+    "window_height": 600,
+    "window_monitor": 0,
+    "discord_webhook_url": "",
+    "game_presets": list(DEFAULT_GAME_PRESETS),
 }
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -63,6 +85,13 @@ _RE_LOADTIME = re.compile(r"Report game_join_loadtime:\s*placeid:(\d+).*?univers
 _RE_CONN_ACCEPTED = re.compile(r"\[DFLog::NetworkClient\]\s*Connection accepted from")
 _RE_DO_TELEPORT = re.compile(r"UgcExperienceController:\s*doTeleport")
 _RE_SEND_DISCONNECT = re.compile(r"Sending disconnect with reason:\s*(\d+)")
+_RE_DISCONNECT_REASON_RX = re.compile(
+    r"(?:Disconnect reason received|Disconnection Notification\. Reason):\s*(\d+)"
+)
+_RE_SAME_ACCOUNT = re.compile(
+    r"same account launched|joined a? ?game from another device|\breason:\s*(?:273|276)\b",
+    re.IGNORECASE,
+)
 _RE_LOST_REASON = re.compile(r"Lost connection with reason\s*:")
 _RE_CONN_LOST = re.compile(r"\[FLog::Network\]\s*Connection lost|\[DFLog::NetworkClient\]\s*Client:Disconnect")
 _RE_HOME_APP = re.compile(
@@ -81,9 +110,56 @@ def default_log_dir() -> Path:
     return Path(local_app) / "Roblox" / "logs"
 
 
+def clear_roblox_shared_cookies(local_app_data: str | Path | None = None) -> bool:
+    """Remove Roblox's shared LocalStorage/RobloxCookies.dat to prevent cross-account bleed."""
+    base = Path(local_app_data) if local_app_data is not None else Path(
+        os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    )
+    cookie_file = base / "Roblox" / "LocalStorage" / "RobloxCookies.dat"
+    try:
+        if cookie_file.is_file():
+            cookie_file.unlink()
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def normalize_game_presets(raw: object) -> list[dict[str, str]]:
+    """Normalize game_presets list from config JSON into clean preset dicts."""
+    if not isinstance(raw, list):
+        return [dict(item) for item in DEFAULT_GAME_PRESETS]
+    cleaned: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for idx, row in enumerate(raw):
+        if not isinstance(row, dict):
+            continue
+        pid = str(row.get("place_id") or "").strip()
+        if not pid.isdigit():
+            continue
+        preset_id = str(row.get("preset_id") or f"preset_{pid}_{idx}").strip()
+        if preset_id in seen_ids:
+            preset_id = f"{preset_id}_{idx}"
+        seen_ids.add(preset_id)
+        cleaned.append(
+            {
+                "preset_id": preset_id,
+                "name": str(row.get("name") or f"Place {pid}").strip(),
+                "place_id": pid,
+                "universe_id": str(row.get("universe_id") or "").strip(),
+                "icon_url": str(row.get("icon_url") or "").strip(),
+                "private_server_url": str(row.get("private_server_url") or "").strip(),
+            }
+        )
+    if not cleaned:
+        return [dict(item) for item in DEFAULT_GAME_PRESETS]
+    return cleaned
+
+
 def load_config(path: str | Path) -> dict:
     """Load config JSON safely and backfill any missing default keys."""
     cfg = dict(DEFAULT_CONFIG)
+    cfg["game_presets"] = [dict(item) for item in DEFAULT_GAME_PRESETS]
     p = Path(path)
     if p.exists():
         try:
@@ -97,6 +173,15 @@ def load_config(path: str | Path) -> dict:
     cfg["place_id"] = str(cfg.get("place_id") or DEFAULT_PLACE_ID).strip()
     cfg["universe_id"] = str(cfg.get("universe_id") or DEFAULT_UNIVERSE_ID).strip()
     cfg["private_server_url"] = str(cfg.get("private_server_url") or "").strip()
+    cfg["game_presets"] = normalize_game_presets(cfg.get("game_presets"))
+    if cfg.get("language") not in ("th", "en"):
+        cfg["language"] = "th"
+    if cfg.get("view_density") not in ("card", "compact", "list"):
+        cfg["view_density"] = "card"
+    if cfg.get("accent_theme") not in ("emerald", "violet", "sky", "amber", "mono"):
+        cfg["accent_theme"] = "emerald"
+    if cfg.get("window_layout_mode") not in ("grid", "custom_size"):
+        cfg["window_layout_mode"] = "grid"
     return cfg
 
 
@@ -109,6 +194,7 @@ def save_config(path: str | Path, cfg: dict) -> dict:
     merged["place_id"] = str(merged["place_id"]).strip() or DEFAULT_PLACE_ID
     merged["universe_id"] = str(merged["universe_id"]).strip() or DEFAULT_UNIVERSE_ID
     merged["private_server_url"] = str(merged["private_server_url"]).strip()
+    merged["game_presets"] = normalize_game_presets(merged.get("game_presets"))
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -149,6 +235,7 @@ class LogState:
     state_since: float = 0.0
     ever_connected: bool = False
     last_reason: str = ""
+    same_account_conflict: bool = False
 
 
 class LogStateParser:
@@ -175,6 +262,8 @@ class LogStateParser:
         self.info.last_event_text = event
         if reason or new_state == "IN_GAME":
             self.info.last_reason = reason
+        if new_state == "IN_GAME":
+            self.info.same_account_conflict = False
 
     def feed_line(self, line: str, now: float | None = None) -> LogState:
         ts = time.monotonic() if now is None else now
@@ -203,10 +292,30 @@ class LogStateParser:
             self._set_state("TELEPORTING", ts, "Teleport initiated", preserve_since_if_same=True)
             return self.info
 
-        m_disc = _RE_SEND_DISCONNECT.search(text)
+        if _RE_SAME_ACCOUNT.search(text):
+            self.info.same_account_conflict = True
+            self._set_state(
+                "DISCONNECTED",
+                ts,
+                "Same account conflict (273/276)",
+                reason="Same account conflict (273/276)",
+                preserve_since_if_same=True,
+            )
+            return self.info
+
+        m_disc = _RE_SEND_DISCONNECT.search(text) or _RE_DISCONNECT_REASON_RX.search(text)
         if m_disc:
             code = m_disc.group(1)
-            if code == "285" or self.info.state == "TELEPORTING":
+            if code in ("273", "276"):
+                self.info.same_account_conflict = True
+                self._set_state(
+                    "DISCONNECTED",
+                    ts,
+                    f"Same account conflict (reason {code})",
+                    reason=f"reason {code}",
+                    preserve_since_if_same=True,
+                )
+            elif code == "285" or self.info.state == "TELEPORTING":
                 self._set_state("TELEPORTING", ts, f"Teleport transfer (reason {code})", preserve_since_if_same=True)
             else:
                 self._set_state(
@@ -908,10 +1017,17 @@ def launch_roblox_protocol(
     exe_finder: Callable[[], Path | None] = find_roblox_player_exe,
     popen_fn: Callable[..., object] = subprocess.Popen,
     startfile_fn: Callable[[str], None] | None = None,
+    clear_shared_cookies: bool = True,
+    clear_cookies_fn: Callable[[], bool] = clear_roblox_shared_cookies,
 ) -> int | None:
     """Launch a validated roblox:// or roblox-player: URI and return spawned PID if known."""
     if not uri.startswith(("roblox://", "roblox-player:")):
         raise ValueError(f"Refusing to open invalid Roblox URI: {uri!r}")
+    if uri.startswith("roblox-player:") and clear_shared_cookies:
+        try:
+            clear_cookies_fn()
+        except Exception:
+            pass
     exe = exe_finder()
     if exe is not None:
         proc = popen_fn([str(exe), uri], cwd=str(exe.parent))
@@ -1094,6 +1210,8 @@ class _AccountSlot:
     admin_warned: bool = False
     offline_logged: bool = False
     just_entered_game: bool = False
+    consecutive_failures: int = 0
+    in_game_since: float | None = None
 
 
 class MultiWatchdogController:
@@ -1115,6 +1233,8 @@ class MultiWatchdogController:
         launch_protocol_fn: Callable[[str], int | None] = launch_roblox_protocol,
         internet_fn: Callable[[], bool] = check_internet,
         tile_windows_fn: Callable[[list[int], dict[int, str] | None], int] = arrange_roblox_windows,
+        webhook_fn: Callable[[str, str, str, int], object] | None = None,
+        clear_cookies_fn: Callable[[], bool] | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         wall_clock_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -1148,6 +1268,13 @@ class MultiWatchdogController:
         self._launch_protocol = launch_protocol_fn
         self._check_internet = internet_fn
         self._tile_windows = tile_windows_fn
+        self._webhook_fn = webhook_fn
+        if clear_cookies_fn is not None:
+            self._clear_cookies: Callable[[], bool] | None = clear_cookies_fn
+        elif launch_protocol_fn is launch_roblox_protocol:
+            self._clear_cookies = clear_roblox_shared_cookies
+        else:
+            self._clear_cookies = None
         self._clock = clock_fn
         self._wall_clock = wall_clock_fn
         self._sleep = sleep_fn
@@ -1218,10 +1345,90 @@ class MultiWatchdogController:
             except Exception:
                 pass
 
+    def _slot_target(self, slot: _AccountSlot) -> tuple[str, str, str]:
+        """Resolve effective (place_id, private_server_url, job_id) for an account slot."""
+        preset: dict[str, str] | None = None
+        pid_key = (slot.profile.game_preset_id or "").strip()
+        if pid_key:
+            for item in self.config.get("game_presets") or []:
+                if isinstance(item, dict) and item.get("preset_id") == pid_key:
+                    preset = item
+                    break
+
+        place_id = (
+            (slot.profile.place_id or "").strip()
+            or (str(preset.get("place_id") or "").strip() if preset else "")
+            or str(self.config.get("place_id") or DEFAULT_PLACE_ID).strip()
+        )
+        ps_candidate = (
+            (slot.profile.private_server_url or "").strip()
+            or (str(preset.get("private_server_url") or "").strip() if preset else "")
+            or str(self.config.get("private_server_url") or "").strip()
+        )
+        job_candidate = (slot.profile.job_id or "").strip()
+        jm = (slot.profile.join_mode or "auto").strip().lower()
+        if jm == "public":
+            return place_id, "", ""
+        if jm == "private":
+            return place_id, ps_candidate, ""
+        if jm == "job":
+            return place_id, "", job_candidate
+        return place_id, ps_candidate, job_candidate
+
     def _slot_place_and_ps(self, slot: _AccountSlot) -> tuple[str, str]:
-        place_id = (slot.profile.place_id or "").strip() or str(self.config.get("place_id") or DEFAULT_PLACE_ID).strip()
-        ps_url = (slot.profile.private_server_url or "").strip() or str(self.config.get("private_server_url") or "").strip()
+        place_id, ps_url, _ = self._slot_target(slot)
         return place_id, ps_url
+
+    def _slot_timing(self, slot: _AccountSlot) -> tuple[float, float, float, float]:
+        """Resolve per-account timing overrides or fall back to global config."""
+        disc = float(
+            slot.profile.disconnect_grace_sec
+            if slot.profile.disconnect_grace_sec is not None
+            else self.config.get("disconnect_grace_sec", 12)
+        )
+        tp = float(
+            slot.profile.teleport_grace_sec
+            if slot.profile.teleport_grace_sec is not None
+            else self.config.get("teleport_grace_sec", 25)
+        )
+        cd = float(
+            slot.profile.relaunch_cooldown_sec
+            if slot.profile.relaunch_cooldown_sec is not None
+            else self.config.get("relaunch_cooldown_sec", 45)
+        )
+        join_t = float(
+            slot.profile.join_timeout_sec
+            if slot.profile.join_timeout_sec is not None
+            else self.config.get("join_timeout_sec", 70)
+        )
+        return disc, tp, cd, join_t
+
+    def _notify_webhook(self, title: str, description: str, color: int = 0x22C55E) -> None:
+        url = str(self.config.get("discord_webhook_url") or "").strip()
+        if not url:
+            return
+        if self._webhook_fn is not None:
+            try:
+                self._webhook_fn(url, title, description, color)
+            except Exception:
+                pass
+            return
+        threading.Thread(
+            target=lambda: send_discord_webhook(url, title, description, color=color),
+            daemon=True,
+        ).start()
+
+    def _run_tile_windows(self, pids: list[int], titles: dict[int, str]) -> int:
+        if self._tile_windows is arrange_roblox_windows:
+            return arrange_roblox_windows(
+                pids,
+                titles,
+                monitor_index=int(self.config.get("window_monitor", 0) or 0),
+                mode=str(self.config.get("window_layout_mode") or "grid"),
+                custom_width=int(self.config.get("window_width", 800) or 800),
+                custom_height=int(self.config.get("window_height", 600) or 600),
+            )
+        return self._tile_windows(pids, titles)
 
     def _ensure_multi_guard(self) -> None:
         if self.config.get("enable_multi_instance", True):
@@ -1371,7 +1578,7 @@ class MultiWatchdogController:
     def _cooldown_remaining(self, slot: _AccountSlot, now: float) -> float:
         if slot.last_relaunch_at is None:
             return 0.0
-        cd = float(self.config.get("relaunch_cooldown_sec", 45))
+        _, _, cd, _ = self._slot_timing(slot)
         return max(0.0, cd - (now - slot.last_relaunch_at))
 
     def _stagger_remaining(self, now: float) -> float:
@@ -1420,6 +1627,25 @@ class MultiWatchdogController:
                 slot.last_event = f"{reason} (stagger {int(stag)}s)"
                 return False
 
+        if not bypass_cooldown and slot.profile.max_retries > 0 and slot.consecutive_failures >= slot.profile.max_retries:
+            slot.profile.enabled = False
+            slot.status = "DISABLED"
+            slot.last_event = f"Paused: reached max retries ({slot.profile.max_retries})"
+            self._emit_log(
+                f"[{slot.profile.label}] Auto-paused after {slot.profile.max_retries} consecutive rejoin attempts."
+            )
+            self._notify_webhook(
+                f"Auto-Paused: {slot.profile.label}",
+                f"Reached max retries ({slot.profile.max_retries}) on reason: {reason}",
+                color=0xEF4444,
+            )
+            if self._on_profile_updated is not None:
+                try:
+                    self._on_profile_updated()
+                except Exception:
+                    pass
+            return False
+
         if self._cookie_getter is None:
             slot.auth_failed = True
             slot.status = "AUTH_ERROR"
@@ -1428,11 +1654,12 @@ class MultiWatchdogController:
 
         self._ensure_multi_guard()
 
-        place_id, ps_url = self._slot_place_and_ps(slot)
+        place_id, ps_url, job_id = self._slot_target(slot)
         if place_id_override:
             place_id = place_id_override.strip()
         if private_server_override:
             ps_url = private_server_override.strip()
+            job_id = ""
         try:
             cookie = self._cookie_getter(slot.profile)
             resolved_code = ""
@@ -1450,12 +1677,18 @@ class MultiWatchdogController:
                 ticket,
                 private_server_url=ps_url,
                 resolved_link_code=resolved_code,
+                job_id=job_id,
             )
         except RobloxAuthError as exc:
             slot.auth_failed = True
             slot.status = "AUTH_ERROR"
             slot.last_event = str(exc)
             self._emit_log(f"[{slot.profile.label}] Auth error: {exc} — update cookie.")
+            self._notify_webhook(
+                f"Cookie Expired: {slot.profile.label}",
+                str(exc),
+                color=0xEF4444,
+            )
             return False
         except (RobloxTransientError, ValueError) as exc:
             slot.last_relaunch_at = now
@@ -1497,6 +1730,12 @@ class MultiWatchdogController:
         redacted = redact_launch_uri(uri)
         self._emit_log(f"[{slot.profile.label}] Rejoining PlaceId {place_id} ({reason}) -> {redacted}")
 
+        if self._clear_cookies is not None:
+            try:
+                self._clear_cookies()
+            except Exception:
+                pass
+
         spawned_pid = self._launch_protocol(uri)
         wall_now = self._wall_clock()
 
@@ -1507,6 +1746,11 @@ class MultiWatchdogController:
         slot.last_relaunch_at = now
         self._last_any_launch_at = now
         slot.rejoin_count += 1
+        slot.in_game_since = None
+        if bypass_cooldown:
+            slot.consecutive_failures = 0
+        else:
+            slot.consecutive_failures += 1
         slot.admin_warned = False
         slot.tray_since = None
         slot.auth_failed = False
@@ -1514,6 +1758,11 @@ class MultiWatchdogController:
         slot.last_event = f"Relaunched: {reason}"
         slot.last_redacted_uri = redacted
         slot.parser.reset(now=now, initial_state="JOINING")
+        self._notify_webhook(
+            f"Rejoin: {slot.profile.label}",
+            f"PlaceId: `{place_id}`\nReason: {reason}",
+            color=0xF59E0B,
+        )
         if self._on_profile_updated is not None:
             try:
                 self._on_profile_updated()
@@ -1638,24 +1887,25 @@ class MultiWatchdogController:
             log_metas = list_roblox_player_logs(self._log_dir)
             self._reconcile_bindings(live_pids, log_metas, now)
 
-            disc_grace = float(self.config.get("disconnect_grace_sec", 12))
-            tp_grace = float(self.config.get("teleport_grace_sec", 25))
             tray_grace = float(self.config.get("tray_grace_sec", 6))
-            join_timeout = float(self.config.get("join_timeout_sec", 70))
 
             any_newly_in_game = False
 
             for slot in self._slots:
+                disc_grace, tp_grace, _cd, join_timeout = self._slot_timing(slot)
                 if not slot.profile.enabled:
                     slot.status = "DISABLED"
                     slot.last_event = "Disabled by user"
+                    slot.in_game_since = None
                     continue
                 if slot.auth_failed:
                     slot.status = "AUTH_ERROR"
+                    slot.in_game_since = None
                     continue
 
                 if slot.pid is None:
                     slot.tray_since = None
+                    slot.in_game_since = None
                     slot.admin_warned = False
                     # If launched via fallback without PID, give it up to join_timeout before marking missing
                     if slot.launch_btid and slot.last_relaunch_at is not None and (now - slot.last_relaunch_at) < 12.0:
@@ -1667,6 +1917,7 @@ class MultiWatchdogController:
                     continue
 
                 if slot.pid not in vis_set:
+                    slot.in_game_since = None
                     if slot.tray_since is None:
                         slot.tray_since = now
                     tray_elapsed = max(0.0, now - slot.tray_since)
@@ -1685,31 +1936,57 @@ class MultiWatchdogController:
 
                 if info.state == "IN_GAME":
                     slot.offline_logged = False
+                    slot.consecutive_failures = 0
+                    if slot.in_game_since is None:
+                        slot.in_game_since = now
                     slot.status = "IN_GAME"
                     slot.last_event = info.last_event_text
                     if prev_state != "IN_GAME":
                         any_newly_in_game = True
+                    if slot.profile.periodic_restart_min > 0:
+                        in_game_elapsed = max(0.0, now - slot.in_game_since)
+                        if in_game_elapsed >= slot.profile.periodic_restart_min * 60.0:
+                            self._trigger_slot_relaunch(
+                                slot,
+                                f"Scheduled restart ({slot.profile.periodic_restart_min}m)",
+                                now,
+                                force_kill=True,
+                            )
                 elif info.state == "TELEPORTING":
+                    slot.in_game_since = None
                     slot.status = "TELEPORTING"
                     slot.last_event = f"{info.last_event_text} ({int(elapsed)}s/{int(tp_grace)}s)"
                     if elapsed >= tp_grace:
                         self._trigger_slot_relaunch(slot, "Teleport timed out", now, force_kill=True)
                 elif info.state == "DISCONNECTED":
+                    slot.in_game_since = None
                     slot.status = "DISCONNECTED"
-                    slot.last_event = f"{info.last_event_text} ({int(elapsed)}s/{int(disc_grace)}s)"
-                    if elapsed >= disc_grace:
-                        why = f"Disconnected ({info.last_reason})" if info.last_reason else "Disconnected"
+                    effective_grace = min(disc_grace, 3.0) if info.same_account_conflict else disc_grace
+                    slot.last_event = f"{info.last_event_text} ({int(elapsed)}s/{int(effective_grace)}s)"
+                    if elapsed >= effective_grace:
+                        if info.same_account_conflict:
+                            why = "Same account conflict (273/276) — relaunching with isolated AuthTicket"
+                        else:
+                            why = f"Disconnected ({info.last_reason})" if info.last_reason else "Disconnected"
                         self._trigger_slot_relaunch(slot, why, now, force_kill=True)
                 elif info.state == "HOME_APP":
+                    slot.in_game_since = None
                     slot.status = "HOME_APP"
                     slot.last_event = f"On Roblox Home App ({int(elapsed)}s/{int(disc_grace)}s)"
                     if elapsed >= disc_grace:
                         self._trigger_slot_relaunch(slot, "Stuck on Roblox Home App", now, force_kill=True)
                 else:
+                    slot.in_game_since = None
                     slot.status = info.state
                     slot.last_event = f"Waiting for connection ({int(elapsed)}s/{int(join_timeout)}s)"
                     if elapsed >= join_timeout:
                         self._trigger_slot_relaunch(slot, "Join/Load timed out", now, force_kill=True)
+
+            if any_newly_in_game and len(self._slots) > 1 and self._clear_cookies is not None:
+                try:
+                    self._clear_cookies()
+                except Exception:
+                    pass
 
             if any_newly_in_game and self.config.get("auto_tile_windows", False):
                 pids_to_tile = [s.pid for s in self._slots if s.pid is not None and s.pid in vis_set]
@@ -1721,7 +1998,7 @@ class MultiWatchdogController:
 
         if tile_args is not None:
             try:
-                self._tile_windows(tile_args[0], tile_args[1])
+                self._run_tile_windows(tile_args[0], tile_args[1])
             except Exception:
                 pass
 
@@ -1750,6 +2027,7 @@ class MultiWatchdogController:
             target = next((s for s in self._slots if s.profile.account_id == account_id), None)
             if target is not None:
                 target.auth_failed = False
+                target.consecutive_failures = 0
                 if not target.profile.enabled:
                     target.profile.enabled = True
                     profile_changed = True
@@ -1868,7 +2146,7 @@ class MultiWatchdogController:
             for p in vis_pids:
                 if p not in ordered:
                     ordered.append(p)
-        count = self._tile_windows(ordered, titles)
+        count = self._run_tile_windows(ordered, titles)
         self._emit_log(f"Tiled {count} Roblox window(s).")
         return count
 

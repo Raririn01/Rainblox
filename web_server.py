@@ -28,7 +28,9 @@ from multi_account import (
     RobloxAuthClient,
     RobloxAuthError,
     RobloxTransientError,
+    list_monitors,
     normalize_cookie,
+    send_discord_webhook,
 )
 from watchdog_core import (
     DEFAULT_CONFIG,
@@ -40,6 +42,7 @@ from watchdog_core import (
     get_roblox_version_name,
     is_admin,
     load_config,
+    normalize_game_presets,
     parse_target_override,
     save_config,
 )
@@ -59,6 +62,25 @@ def _parse_positive_int(val: Any, label: str, *, allow_zero: bool = False) -> in
         return parsed
     except (TypeError, ValueError):
         raise ValueError(f"{label} must be >= {0 if allow_zero else 1}")
+
+
+def _opt_pos_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        parsed = int(float(val))
+        return parsed if parsed >= 1 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _nonneg_int(val: Any) -> int:
+    if val is None or val == "":
+        return 0
+    try:
+        return max(0, int(float(val)))
+    except (TypeError, ValueError):
+        return 0
 
 
 class WatchdogWebServer:
@@ -264,6 +286,12 @@ class WatchdogWebServer:
                     )
                     return
 
+                if path == "/api/config/export":
+                    with server_ref._store_lock:
+                        export_cfg = dict(server_ref.config)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "version": 2, "config": export_cfg})
+                    return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
             def do_POST(self) -> None:
@@ -353,6 +381,11 @@ class WatchdogWebServer:
 
         exe_path = find_roblox_player_exe()
         version_name = get_roblox_version_name(exe_path) or "unknown"
+        monitors = list_monitors()
+        presets = cfg_copy.get("game_presets") or []
+        preset_by_id = {p["preset_id"]: p for p in presets if isinstance(p, dict) and p.get("preset_id")}
+        preset_by_pid = {p["place_id"]: p for p in presets if isinstance(p, dict) and p.get("place_id")}
+        needs_setup = (not bool(cfg_copy.get("setup_completed", False))) and len(accounts_copy) == 0
 
         if accounts_copy:
             snap = self.multi_ctrl.inspect_snapshot()
@@ -360,6 +393,15 @@ class WatchdogWebServer:
             enriched_accounts: list[dict[str, Any]] = []
             for prof in accounts_copy:
                 s = snap_by_id.get(prof.account_id)
+                preset = preset_by_id.get(prof.game_preset_id)
+                effective_pid = (
+                    (s.place_id if s else "")
+                    or prof.place_id
+                    or (preset.get("place_id") if preset else "")
+                    or str(cfg_copy.get("place_id") or "")
+                )
+                matched_preset = preset or preset_by_pid.get(effective_pid)
+                game_name = (matched_preset.get("name") if matched_preset else "") or f"Place {effective_pid}"
                 enriched_accounts.append(
                     {
                         "account_id": prof.account_id,
@@ -371,13 +413,24 @@ class WatchdogWebServer:
                         "enabled": prof.enabled,
                         "place_id_override": prof.place_id,
                         "private_server_override": prof.private_server_url,
+                        "game_preset_id": prof.game_preset_id,
+                        "game_name": game_name,
+                        "join_mode": prof.join_mode,
+                        "job_id": prof.job_id,
+                        "disconnect_grace_sec": prof.disconnect_grace_sec,
+                        "teleport_grace_sec": prof.teleport_grace_sec,
+                        "relaunch_cooldown_sec": prof.relaunch_cooldown_sec,
+                        "join_timeout_sec": prof.join_timeout_sec,
+                        "max_retries": prof.max_retries,
+                        "periodic_restart_min": prof.periodic_restart_min,
+                        "group_tag": prof.group_tag,
                         "last_used_at": prof.last_used_at,
                         "avatar_url": avatars.get(prof.user_id, ""),
                         "status": s.status if s else ("DISABLED" if not prof.enabled else "STOPPED"),
                         "pid": s.pid if s else None,
                         "window_visible": s.window_visible if s else False,
                         "log_file": s.log_file if s else "",
-                        "place_id": (s.place_id if s else "") or prof.place_id or str(cfg_copy.get("place_id") or ""),
+                        "place_id": effective_pid,
                         "rejoin_count": s.rejoin_count if s else 0,
                         "last_event": s.last_event if s else "Ready",
                         "launch_uri": s.launch_uri if s else "",
@@ -394,6 +447,8 @@ class WatchdogWebServer:
                 "player_exe": str(exe_path) if exe_path else snap.player_exe,
                 "all_pids": snap.all_pids,
                 "visible_pids": snap.visible_pids,
+                "monitors": monitors,
+                "needs_setup": needs_setup,
                 "config": cfg_copy,
                 "single": None,
                 "accounts": enriched_accounts,
@@ -413,6 +468,8 @@ class WatchdogWebServer:
             "player_exe": str(exe_path) if exe_path else snap_s.player_exe,
             "all_pids": snap_s.pids,
             "visible_pids": snap_s.visible_pids,
+            "monitors": monitors,
+            "needs_setup": needs_setup,
             "config": cfg_copy,
             "single": dataclasses.asdict(snap_s),
             "accounts": [],
@@ -490,13 +547,31 @@ class WatchdogWebServer:
             return HTTPStatus.ACCEPTED, {"ok": True, "queued": True}
 
         if path == "/api/settings" and method == "POST":
-            pid = str(body.get("place_id") or "").strip() or DEFAULT_PLACE_ID
-            ps = str(body.get("private_server_url") or "").strip()
+            pid = str(body.get("place_id") or self.config.get("place_id") or DEFAULT_PLACE_ID).strip()
+            ps = str(body.get("private_server_url") if "private_server_url" in body else self.config.get("private_server_url", "")).strip()
             build_launch_uri(pid, ps)
             disc = _parse_positive_int(body.get("disconnect_grace_sec", self.config["disconnect_grace_sec"]), "Disconnect Grace")
             tp = _parse_positive_int(body.get("teleport_grace_sec", self.config["teleport_grace_sec"]), "Teleport Grace")
             cd = _parse_positive_int(body.get("relaunch_cooldown_sec", self.config["relaunch_cooldown_sec"]), "Relaunch Cooldown")
             stag = _parse_positive_int(body.get("launch_stagger_sec", self.config.get("launch_stagger_sec", 8)), "Launch Stagger", allow_zero=True)
+            win_w = _parse_positive_int(body.get("window_width", self.config.get("window_width", 800)), "Window Width")
+            win_h = _parse_positive_int(body.get("window_height", self.config.get("window_height", 600)), "Window Height")
+            win_mon = _nonneg_int(body.get("window_monitor", self.config.get("window_monitor", 0)))
+
+            lang = str(body.get("language") or self.config.get("language") or "th")
+            if lang not in ("th", "en"):
+                lang = "th"
+            density = str(body.get("view_density") or self.config.get("view_density") or "card")
+            if density not in ("card", "compact", "list"):
+                density = "card"
+            theme = str(body.get("accent_theme") or self.config.get("accent_theme") or "emerald")
+            if theme not in ("emerald", "violet", "sky", "amber", "mono"):
+                theme = "emerald"
+            layout_mode = str(body.get("window_layout_mode") or self.config.get("window_layout_mode") or "grid")
+            if layout_mode not in ("grid", "custom_size"):
+                layout_mode = "grid"
+            webhook = str(body.get("discord_webhook_url") if "discord_webhook_url" in body else self.config.get("discord_webhook_url", "")).strip()
+            presets = normalize_game_presets(body["game_presets"]) if "game_presets" in body else self.config.get("game_presets")
 
             with self._store_lock:
                 new_cfg = {
@@ -511,6 +586,16 @@ class WatchdogWebServer:
                     "auto_start_watchdog": bool(body.get("auto_start_watchdog", self.config["auto_start_watchdog"])),
                     "enable_multi_instance": bool(body.get("enable_multi_instance", self.config.get("enable_multi_instance", True))),
                     "auto_tile_windows": bool(body.get("auto_tile_windows", self.config.get("auto_tile_windows", False))),
+                    "setup_completed": bool(body.get("setup_completed", self.config.get("setup_completed", False))),
+                    "language": lang,
+                    "view_density": density,
+                    "accent_theme": theme,
+                    "window_layout_mode": layout_mode,
+                    "window_width": max(320, win_w),
+                    "window_height": max(240, win_h),
+                    "window_monitor": win_mon,
+                    "discord_webhook_url": webhook,
+                    "game_presets": presets,
                 }
                 saved = save_config(self.config_path, new_cfg)
                 self.config = saved
@@ -521,7 +606,166 @@ class WatchdogWebServer:
                 self.multi_guard.acquire()
             else:
                 self.multi_guard.release()
-            self.append_log(f"Settings saved -> PlaceId={saved['place_id']}")
+            self.append_log(f"Settings saved -> PlaceId={saved['place_id']} ({saved['language']}/{saved['accent_theme']})")
+            return HTTPStatus.OK, {"ok": True, "state": self.get_state()}
+
+        if path == "/api/games/lookup" and method == "POST":
+            raw_in = str(body.get("input") or "").strip()
+            if not raw_in:
+                raise ValueError("กรุณาระบุ Place ID หรือลิงก์เกม Roblox")
+            pid, ps_url = parse_target_override(raw_in, str(self.config.get("place_id") or DEFAULT_PLACE_ID))
+            info = self.auth_client.fetch_game_info(pid)
+            return HTTPStatus.OK, {"ok": True, "game": {**info, "private_server_url": ps_url}}
+
+        if path == "/api/games/presets" and method == "POST":
+            pid = str(body.get("place_id") or "").strip()
+            if not pid.isdigit():
+                raise ValueError("Place ID ต้องเป็นตัวเลขเท่านั้น")
+            ps = str(body.get("private_server_url") or "").strip()
+            if ps:
+                build_launch_uri(pid, ps)
+            name = str(body.get("name") or f"Place {pid}").strip()
+            uni = str(body.get("universe_id") or "").strip()
+            icon = str(body.get("icon_url") or "").strip()
+            set_default = bool(body.get("set_default", False))
+            preset_id = str(body.get("preset_id") or f"preset_{pid}_{uuid.uuid4().hex[:6]}").strip()
+
+            with self._store_lock:
+                presets = list(self.config.get("game_presets") or [])
+                existing = next((p for p in presets if isinstance(p, dict) and p.get("place_id") == pid), None)
+                if existing is not None:
+                    existing["name"] = name
+                    if uni:
+                        existing["universe_id"] = uni
+                    if icon:
+                        existing["icon_url"] = icon
+                    existing["private_server_url"] = ps
+                    preset_out = dict(existing)
+                else:
+                    preset_out = {
+                        "preset_id": preset_id,
+                        "name": name,
+                        "place_id": pid,
+                        "universe_id": uni,
+                        "icon_url": icon,
+                        "private_server_url": ps,
+                    }
+                    presets.append(preset_out)
+                new_cfg = {**self.config, "game_presets": presets}
+                if set_default:
+                    new_cfg["place_id"] = pid
+                    new_cfg["game_name"] = name
+                    new_cfg["universe_id"] = uni or new_cfg.get("universe_id", "")
+                    new_cfg["private_server_url"] = ps
+                saved = save_config(self.config_path, new_cfg)
+                self.config = saved
+            self.single_ctrl.update_config(saved)
+            self.multi_ctrl.update_config(saved)
+            self.append_log(f"Saved game preset: {name} ({pid})")
+            return HTTPStatus.OK, {"ok": True, "preset": preset_out, "state": self.get_state()}
+
+        if path.startswith("/api/games/presets/") and method == "DELETE":
+            target_pid_id = path.split("/", 4)[4] if len(path.split("/")) >= 5 else ""
+            with self._store_lock:
+                presets = [p for p in (self.config.get("game_presets") or []) if p.get("preset_id") != target_pid_id]
+                if not presets:
+                    raise ValueError("ต้องมีเกมอย่างน้อย 1 รายการในคลัง")
+                saved = save_config(self.config_path, {**self.config, "game_presets": presets})
+                self.config = saved
+            self.single_ctrl.update_config(saved)
+            self.multi_ctrl.update_config(saved)
+            return HTTPStatus.OK, {"ok": True, "state": self.get_state()}
+
+        if path == "/api/wizard/complete" and method == "POST":
+            pid = str(body.get("place_id") or self.config.get("place_id") or DEFAULT_PLACE_ID).strip()
+            ps = str(body.get("private_server_url") or "").strip()
+            if not pid.isdigit():
+                raise ValueError("Place ID ต้องเป็นตัวเลขเท่านั้น")
+            if ps:
+                build_launch_uri(pid, ps)
+            game_name = str(body.get("game_name") or self.config.get("game_name") or f"Place {pid}").strip()
+            uni = str(body.get("universe_id") or "").strip()
+            icon = str(body.get("icon_url") or "").strip()
+            lang = str(body.get("language") or self.config.get("language") or "th")
+            density = str(body.get("view_density") or self.config.get("view_density") or "card")
+            theme = str(body.get("accent_theme") or self.config.get("accent_theme") or "emerald")
+            multi_en = bool(body.get("enable_multi_instance", True))
+
+            with self._store_lock:
+                presets = list(self.config.get("game_presets") or [])
+                existing = next((p for p in presets if isinstance(p, dict) and p.get("place_id") == pid), None)
+                if existing is not None:
+                    existing["name"] = game_name
+                    existing["private_server_url"] = ps
+                    if uni:
+                        existing["universe_id"] = uni
+                    if icon:
+                        existing["icon_url"] = icon
+                else:
+                    presets.insert(
+                        0,
+                        {
+                            "preset_id": f"preset_{pid}",
+                            "name": game_name,
+                            "place_id": pid,
+                            "universe_id": uni,
+                            "icon_url": icon,
+                            "private_server_url": ps,
+                        },
+                    )
+                saved = save_config(
+                    self.config_path,
+                    {
+                        **self.config,
+                        "place_id": pid,
+                        "game_name": game_name,
+                        "universe_id": uni or self.config.get("universe_id", ""),
+                        "private_server_url": ps,
+                        "language": lang,
+                        "view_density": density,
+                        "accent_theme": theme,
+                        "enable_multi_instance": multi_en,
+                        "setup_completed": True,
+                        "game_presets": presets,
+                    },
+                )
+                self.config = saved
+            self.single_ctrl.update_config(saved)
+            self.multi_ctrl.update_config(saved)
+            if multi_en:
+                self.multi_guard.acquire()
+            else:
+                self.multi_guard.release()
+            self.append_log(f"Initial setup completed -> {game_name} ({pid})")
+            return HTTPStatus.OK, {"ok": True, "state": self.get_state()}
+
+        if path == "/api/webhook/test" and method == "POST":
+            url = str(body.get("webhook_url") or self.config.get("discord_webhook_url") or "").strip()
+            ok, err = send_discord_webhook(
+                url,
+                "Rainblox Watchdog Connected",
+                "Test alert from Rainblox v2 — Discord notifications are active.",
+                color=0x22C55E,
+            )
+            if not ok:
+                raise ValueError(err or "Failed to send Discord test webhook")
+            self.append_log("Sent test Discord webhook notification.")
+            return HTTPStatus.OK, {"ok": True}
+
+        if path == "/api/config/import" and method == "POST":
+            raw_cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+            if not isinstance(raw_cfg, dict):
+                raise ValueError("Invalid config payload")
+            pid = str(raw_cfg.get("place_id") or self.config.get("place_id") or DEFAULT_PLACE_ID).strip()
+            ps = str(raw_cfg.get("private_server_url") or "").strip()
+            build_launch_uri(pid, ps)
+            with self._store_lock:
+                merged = {**self.config, **raw_cfg, "place_id": pid, "private_server_url": ps}
+                saved = save_config(self.config_path, merged)
+                self.config = saved
+            self.single_ctrl.update_config(saved)
+            self.multi_ctrl.update_config(saved)
+            self.append_log("Imported configuration bundle (without cookies).")
             return HTTPStatus.OK, {"ok": True, "state": self.get_state()}
 
         if path == "/api/tile-windows" and method == "POST":
@@ -556,6 +800,12 @@ class WatchdogWebServer:
             place_ov = str(body.get("place_id") or "").strip()
             ps_ov = str(body.get("private_server_url") or "").strip()
             enabled = bool(body.get("enabled", True))
+            preset_id = str(body.get("game_preset_id") or "").strip()
+            jm = str(body.get("join_mode") or "auto").strip().lower()
+            if jm not in ("auto", "public", "private", "job"):
+                jm = "auto"
+            job_id = str(body.get("job_id") or "").strip()
+            group_tag = str(body.get("group_tag") or "").strip()
             if place_ov and not place_ov.isdigit():
                 raise ValueError("Place ID Override ต้องเป็นตัวเลขเท่านั้น")
             if ps_ov:
@@ -577,6 +827,14 @@ class WatchdogWebServer:
                         existing.place_id = place_ov
                     if ps_ov:
                         existing.private_server_url = ps_ov
+                    if preset_id:
+                        existing.game_preset_id = preset_id
+                    if "join_mode" in body:
+                        existing.join_mode = jm
+                    if "job_id" in body:
+                        existing.job_id = job_id
+                    if "group_tag" in body:
+                        existing.group_tag = group_tag
                     existing.enabled = enabled
                     saved_acc = existing
                     self.append_log(f"Updated account {saved_acc.label} (ID {saved_acc.user_id}).")
@@ -591,6 +849,16 @@ class WatchdogWebServer:
                         place_id=place_ov,
                         private_server_url=ps_ov,
                         encrypted_cookie=enc,
+                        game_preset_id=preset_id,
+                        join_mode=jm,
+                        job_id=job_id,
+                        disconnect_grace_sec=_opt_pos_int(body.get("disconnect_grace_sec")),
+                        teleport_grace_sec=_opt_pos_int(body.get("teleport_grace_sec")),
+                        relaunch_cooldown_sec=_opt_pos_int(body.get("relaunch_cooldown_sec")),
+                        join_timeout_sec=_opt_pos_int(body.get("join_timeout_sec")),
+                        max_retries=_nonneg_int(body.get("max_retries")),
+                        periodic_restart_min=_nonneg_int(body.get("periodic_restart_min")),
+                        group_tag=group_tag,
                     )
                     self.accounts.append(saved_acc)
                     self.append_log(f"Added account {saved_acc.label} (ID {saved_acc.user_id}).")
@@ -669,10 +937,33 @@ class WatchdogWebServer:
                             return HTTPStatus.NOT_FOUND, {"error": "Account not found"}
                         if "alias" in body:
                             acc.alias = str(body.get("alias") or "").strip()
+                        if "game_preset_id" in body:
+                            acc.game_preset_id = str(body.get("game_preset_id") or "").strip()
+                            if "place_id" not in body:
+                                acc.place_id = ""
                         if place_ov is not None:
                             acc.place_id = place_ov
                         if ps_ov is not None:
                             acc.private_server_url = ps_ov
+                        if "join_mode" in body:
+                            jm = str(body.get("join_mode") or "auto").strip().lower()
+                            acc.join_mode = jm if jm in ("auto", "public", "private", "job") else "auto"
+                        if "job_id" in body:
+                            acc.job_id = str(body.get("job_id") or "").strip()
+                        if "disconnect_grace_sec" in body:
+                            acc.disconnect_grace_sec = _opt_pos_int(body.get("disconnect_grace_sec"))
+                        if "teleport_grace_sec" in body:
+                            acc.teleport_grace_sec = _opt_pos_int(body.get("teleport_grace_sec"))
+                        if "relaunch_cooldown_sec" in body:
+                            acc.relaunch_cooldown_sec = _opt_pos_int(body.get("relaunch_cooldown_sec"))
+                        if "join_timeout_sec" in body:
+                            acc.join_timeout_sec = _opt_pos_int(body.get("join_timeout_sec"))
+                        if "max_retries" in body:
+                            acc.max_retries = _nonneg_int(body.get("max_retries"))
+                        if "periodic_restart_min" in body:
+                            acc.periodic_restart_min = _nonneg_int(body.get("periodic_restart_min"))
+                        if "group_tag" in body:
+                            acc.group_tag = str(body.get("group_tag") or "").strip()
                         if "enabled" in body:
                             acc.enabled = bool(body.get("enabled"))
                         if enc is not None and user_info is not None:

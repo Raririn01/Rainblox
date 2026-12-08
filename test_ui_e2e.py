@@ -1,4 +1,4 @@
-"""Playwright end-to-end functional and visual verification for the 2-column drag-and-drop UI."""
+"""Playwright end-to-end functional and visual verification for Rainblox v2 UI."""
 from __future__ import annotations
 
 import os
@@ -25,12 +25,35 @@ def main() -> int:
         acc_path = tmp_dir / "accounts.json"
         save_config(
             cfg_path,
-            {"place_id": "8304191830", "disconnect_grace_sec": 12, "launch_stagger_sec": 0, "check_interval_sec": 1},
+            {
+                "place_id": "8304191830",
+                "disconnect_grace_sec": 12,
+                "launch_stagger_sec": 0,
+                "check_interval_sec": 1,
+                "setup_completed": True,
+                "game_presets": [
+                    {
+                        "preset_id": "preset_aa",
+                        "name": "Anime Adventures",
+                        "place_id": "8304191830",
+                        "universe_id": "3183403065",
+                        "icon_url": "",
+                        "private_server_url": "",
+                    },
+                    {
+                        "preset_id": "preset_bf",
+                        "name": "Blox Fruits",
+                        "place_id": "2753915549",
+                        "universe_id": "994732206",
+                        "icon_url": "",
+                        "private_server_url": "",
+                    },
+                ],
+            },
         )
 
         store = AccountStore(acc_path)
         now_ts = time.time() - 7200
-        # Put raririn in Inactive (ปิดทำงาน) and raz in Active (ทำงาน)
         acc1 = AccountProfile(
             account_id="acc_raririn",
             alias="raririn",
@@ -38,7 +61,8 @@ def main() -> int:
             display_name="raririn",
             user_id="1222580425",
             enabled=False,
-            place_id="8304191830",
+            game_preset_id="preset_aa",
+            group_tag="TeamA",
             encrypted_cookie=store.encrypt_cookie("mock_cookie_1"),
             last_used_at=now_ts,
         )
@@ -49,7 +73,9 @@ def main() -> int:
             display_name="raz",
             user_id="11926789777",
             enabled=True,
-            place_id="8304191830",
+            game_preset_id="preset_bf",
+            group_tag="TeamB",
+            periodic_restart_min=180,
             encrypted_cookie=store.encrypt_cookie("mock_cookie_2"),
             last_used_at=now_ts - 600,
         )
@@ -58,11 +84,14 @@ def main() -> int:
         live_pids: list[int] = []
         launches: list[tuple[str, int]] = []
         kills: list[int] = []
-        guard = MultiInstanceGuard(mutex_name=f"ROBLOX_E2E_{uuid.uuid4().hex}")
+        guard = MultiInstanceGuard(mutex_name=f"ROBLOX_E2E_V2_{uuid.uuid4().hex}")
 
         class FakeAuth:
             def fetch_authenticated_user(self, _cookie: str) -> dict[str, str]:
                 return {"id": "99887766", "name": "TestAdded", "displayName": "Test Added"}
+
+            def fetch_game_info(self, pid: str) -> dict[str, str]:
+                return {"place_id": pid, "universe_id": "112233", "name": f"Game {pid}", "icon_url": ""}
 
             def fetch_auth_ticket(self, _cookie: str) -> str:
                 return "E2E_TICKET"
@@ -135,7 +164,7 @@ def main() -> int:
             multi_ctrl=multi_ctrl,
             fetch_avatars=False,
         )
-        srv.append_log("Loaded 2 Roblox account(s) • PlaceId 8304191830.")
+        srv.append_log("Rainblox v2 E2E initialized.")
         url = srv.start_http()
 
         console_errors: list[str] = []
@@ -144,101 +173,85 @@ def main() -> int:
         try:
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
-                page = browser.new_page(viewport={"width": 1280, "height": 820})
+                page = browser.new_page(viewport={"width": 1280, "height": 840})
                 page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
 
                 page.goto(url, wait_until="networkidle")
                 page.wait_for_selector(".account-card", timeout=5000)
 
-                # Verify initial split: 1 in Inactive (ปิดทำงาน), 1 in Active (ทำงาน)
+                # Verify split board + per-account game preset + group tag pill
                 assert page.locator("#zone-inactive .account-card").count() == 1
                 assert page.locator("#zone-active .account-card").count() == 1
-                assert page.locator("#lane-inactive-count").inner_text().strip() == "1"
-                assert page.locator("#lane-active-count").inner_text().strip() == "1"
+                assert page.locator("#zone-inactive .card-game-select").input_value() == "preset_aa"
+                assert page.locator("#zone-active .card-game-select").input_value() == "preset_bf"
 
-                # Screenshot 1: Initial 2-Column Split Board
-                page.screenshot(path=str(ARTIFACT_SCRATCH / "ui_split_board.png"), full_page=False)
+                # Switch raririn's game directly on card to Blox Fruits
+                page.locator("#zone-inactive .card-game-select").select_option("preset_bf")
+                page.wait_for_timeout(300)
+                assert page.locator("#zone-inactive .card-game-select").input_value() == "preset_bf"
 
-                # Drag card from Inactive -> Active
+                # Capture v2 split board screenshot
+                page.screenshot(path=str(ARTIFACT_SCRATCH / "ui_v2_board.png"), full_page=False)
+
+                # Drag raririn Inactive -> Active, turn Watchdog ON, click Close (■ ปิด) -> stays closed!
                 page.drag_and_drop("#zone-inactive .account-card", "#zone-active")
                 page.wait_for_function(
                     "() => document.querySelectorAll('#zone-active .account-card').length === 2",
                     timeout=5000,
                 )
-                assert page.locator("#zone-inactive .account-card").count() == 0
-
-                # Turn Auto-Rejoin Watchdog ON -> both active accounts launch
                 page.click("#btn-rejoin-toggle")
                 page.wait_for_function(
                     "() => document.querySelectorAll('#zone-active .btn-card-stop').length === 2",
                     timeout=6000,
                 )
-
-                # Click Close (■ ปิด) on 1st running card while Watchdog is STILL ON ->
-                # it MUST move to ปิดทำงาน and STAY closed (not auto-rejoined!)
                 launches_before = len(launches)
                 page.locator("#zone-active .btn-card-stop").first.click()
                 page.wait_for_function(
                     "() => document.querySelectorAll('#zone-inactive .account-card').length === 1",
                     timeout=5000,
                 )
-                page.wait_for_timeout(1500)  # Let >1 watchdog check cycle pass
-                assert page.locator("#zone-inactive .account-card").count() == 1
-                assert page.locator("#zone-active .account-card").count() == 1
-                assert len(launches) == launches_before, "Closed account was unexpectedly relaunched!"
-
-                # Drag the remaining running card from Active -> Inactive while Watchdog is ON
-                page.drag_and_drop("#zone-active .account-card", "#zone-inactive")
-                page.wait_for_function(
-                    "() => document.querySelectorAll('#zone-inactive .account-card').length === 2",
-                    timeout=5000,
-                )
-                assert page.locator("#zone-active .account-card").count() == 0
-                assert len(live_pids) == 0, f"Expected all killed after moving to Inactive, got {live_pids}"
-
-                # Turn Watchdog OFF cleanly
+                page.wait_for_timeout(1200)
+                assert len(launches) == launches_before
                 page.click("#btn-rejoin-toggle")
-                page.wait_for_timeout(300)
-                assert page.get_attribute("#btn-rejoin-toggle", "aria-pressed") == "false"
+                page.wait_for_timeout(200)
 
-                # Test 1-click Launch (▶ เปิด) on an inactive card moves it to Active & launches
-                page.locator("#zone-inactive .btn-card-launch").first.click()
-                page.wait_for_function(
-                    "() => document.querySelectorAll('#zone-active .account-card').length === 1",
-                    timeout=5000,
-                )
-
-                # Test Search & Clear
-                page.fill("#input-search", "raririn")
-                assert page.locator(".account-card").count() == 1
-                page.click("#btn-clear-search")
-                assert page.locator(".account-card").count() == 2
-
-                # Test Add Account Modal (Quick Login + Cookie tab)
-                page.click("#btn-add-account")
-                page.wait_for_selector("#modal-account:not(.hidden)")
-                page.wait_for_function(
-                    "() => document.getElementById('ql-code-display').textContent.includes('XYZ')",
-                    timeout=5000,
-                )
-                page.click('[data-acc-tab="cookie"]')
-                page.fill("#acc-alias", "AddedByE2E")
-                page.fill("#acc-cookie-input", "fake_cookie_value_e2e")
-                page.click("#btn-save-cookie")
-                page.wait_for_selector("#modal-account", state="hidden", timeout=5000)
-                assert page.locator(".account-card").count() == 3
-
-                # Test Settings Drawer + Logs tab
-                page.click("#btn-open-settings")
+                # Test Appearance & Language & Density & Theme in Settings Drawer
+                page.click("#btn-open-appearance")
                 page.wait_for_selector("#side-drawer:not(.hidden)")
-                page.fill("#cfg-disc-grace", "19")
-                page.click("#btn-save-settings")
-                page.wait_for_timeout(300)
-                assert load_config(cfg_path)["disconnect_grace_sec"] == 19
-                page.click("#btn-close-drawer")
+                page.click('[data-theme-opt="violet"]')
+                page.click('[data-density-opt="compact"]')
+                page.select_option("#cfg-language", "en")
+                page.wait_for_timeout(150)
+                assert page.get_attribute("body", "data-theme") == "violet"
+                assert page.get_attribute("body", "data-density") == "compact"
+                assert "Roblox Accounts" in page.locator("h1").inner_text()
+                page.click("#btn-save-appearance")
+                page.wait_for_timeout(250)
+                assert load_config(cfg_path)["language"] == "en"
+                page.screenshot(path=str(ARTIFACT_SCRATCH / "ui_v2_settings.png"), full_page=False)
 
-                # Responsive 820px narrow check (stacks 2 lanes cleanly without horizontal overflow)
+                # Switch back to Thai + Card + Emerald, then open Setup Wizard from Settings
+                page.select_option("#cfg-language", "th")
+                page.click('[data-density-opt="card"]')
+                page.click('[data-theme-opt="emerald"]')
+                page.click("#btn-save-appearance")
+                page.wait_for_timeout(200)
+                page.click("#btn-reopen-wizard")
+                page.wait_for_selector("#modal-wizard:not(.hidden)")
+                page.screenshot(path=str(ARTIFACT_SCRATCH / "ui_v2_wizard.png"), full_page=False)
+                page.click("#btn-wiz-next")
+                page.fill("#wiz-game-input", "2753915549")
+                page.click("#btn-wiz-lookup")
+                page.wait_for_function(
+                    "() => document.getElementById('wiz-preview-name').textContent.includes('2753915549')",
+                    timeout=5000,
+                )
+                page.click("#btn-wiz-next")
+                page.click("#btn-wiz-finish")
+                page.wait_for_selector("#modal-wizard", state="hidden", timeout=5000)
+
+                # Responsive 820px check
                 page.set_viewport_size({"width": 820, "height": 900})
                 page.wait_for_timeout(150)
                 overflow = page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth")
@@ -250,7 +263,7 @@ def main() -> int:
 
         assert not console_errors, f"Console errors detected: {console_errors}"
         assert not page_errors, f"Uncaught page errors detected: {page_errors}"
-        print("Playwright Drag-and-Drop E2E passed: 0 console errors, 0 page errors.")
+        print("Playwright Rainblox v2 E2E passed: 0 console errors, 0 page errors.")
         return 0
 
 

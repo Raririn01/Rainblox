@@ -117,6 +117,14 @@ if os.name == "nt" and wintypes is not None:
             ("bottom", ctypes.c_long),
         ]
 
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", _RECT),
+            ("rcWork", _RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
     _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -576,6 +584,66 @@ class RobloxAuthClient:
                 out[tid] = img
         return out
 
+    def fetch_game_info(self, place_id: str) -> dict[str, str]:
+        """Fetch Roblox experience name, universeId, and icon URL for a numeric place_id."""
+        pid = str(place_id or "").strip()
+        if not pid.isdigit():
+            raise ValueError(f"Invalid place_id {place_id!r}: must contain digits only")
+
+        universe_id = ""
+        name = ""
+        icon_url = ""
+
+        try:
+            req_uni = urllib.request.Request(
+                f"https://apis.roblox.com/universes/v1/places/{pid}/universe",
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                method="GET",
+            )
+            with self._open(req_uni) as resp:
+                u_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(u_data, dict) and u_data.get("universeId"):
+                universe_id = str(u_data["universeId"]).strip()
+        except Exception:
+            universe_id = ""
+
+        if universe_id:
+            try:
+                req_game = urllib.request.Request(
+                    f"https://games.roblox.com/v1/games?universeIds={universe_id}",
+                    headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                    method="GET",
+                )
+                with self._open(req_game) as resp:
+                    g_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                items = g_data.get("data") if isinstance(g_data, dict) else None
+                if isinstance(items, list) and items and isinstance(items[0], dict):
+                    name = str(items[0].get("name") or "").strip()
+            except Exception:
+                pass
+
+            try:
+                req_icon = urllib.request.Request(
+                    f"https://thumbnails.roblox.com/v1/games/icons?universeIds={universe_id}&size=150x150&format=Png&isCircular=false",
+                    headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                    method="GET",
+                )
+                with self._open(req_icon) as resp:
+                    i_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                i_items = i_data.get("data") if isinstance(i_data, dict) else None
+                if isinstance(i_items, list) and i_items and isinstance(i_items[0], dict):
+                    if i_items[0].get("state") == "Completed":
+                        icon_url = str(i_items[0].get("imageUrl") or "").strip()
+            except Exception:
+                pass
+
+        return {
+            "place_id": pid,
+            "universe_id": universe_id,
+            "name": name or f"Place {pid}",
+            "icon_url": icon_url,
+        }
+
 
 def generate_browser_tracker_id() -> str:
     """Generate a unique 13-digit browserTrackerId to bind launch -> Roblox Player log."""
@@ -640,6 +708,16 @@ class AccountProfile:
     private_server_url: str = ""
     encrypted_cookie: str = ""
     last_used_at: float = 0.0
+    game_preset_id: str = ""
+    join_mode: str = "auto"  # auto | public | private | job
+    job_id: str = ""
+    disconnect_grace_sec: int | None = None
+    teleport_grace_sec: int | None = None
+    relaunch_cooldown_sec: int | None = None
+    join_timeout_sec: int | None = None
+    max_retries: int = 0
+    periodic_restart_min: int = 0
+    group_tag: str = ""
 
     @property
     def label(self) -> str:
@@ -692,11 +770,29 @@ class AccountStore:
         if not isinstance(items, list):
             return []
 
+        def _opt_pos_int(raw: Any) -> int | None:
+            if raw is None or raw == "":
+                return None
+            try:
+                v = int(float(raw))
+                return v if v >= 1 else None
+            except (TypeError, ValueError):
+                return None
+
+        def _nonneg_int(raw: Any) -> int:
+            try:
+                return max(0, int(float(raw or 0)))
+            except (TypeError, ValueError):
+                return 0
+
         result: list[AccountProfile] = []
         for row in items:
             if not isinstance(row, dict):
                 continue
             acc_id = str(row.get("account_id") or "").strip() or AccountProfile.new_id()
+            jm = str(row.get("join_mode") or "auto").strip().lower()
+            if jm not in ("auto", "public", "private", "job"):
+                jm = "auto"
             result.append(
                 AccountProfile(
                     account_id=acc_id,
@@ -709,6 +805,16 @@ class AccountStore:
                     private_server_url=str(row.get("private_server_url") or "").strip(),
                     encrypted_cookie=str(row.get("encrypted_cookie") or "").strip(),
                     last_used_at=float(row.get("last_used_at") or 0.0),
+                    game_preset_id=str(row.get("game_preset_id") or "").strip(),
+                    join_mode=jm,
+                    job_id=str(row.get("job_id") or "").strip(),
+                    disconnect_grace_sec=_opt_pos_int(row.get("disconnect_grace_sec")),
+                    teleport_grace_sec=_opt_pos_int(row.get("teleport_grace_sec")),
+                    relaunch_cooldown_sec=_opt_pos_int(row.get("relaunch_cooldown_sec")),
+                    join_timeout_sec=_opt_pos_int(row.get("join_timeout_sec")),
+                    max_retries=_nonneg_int(row.get("max_retries")),
+                    periodic_restart_min=_nonneg_int(row.get("periodic_restart_min")),
+                    group_tag=str(row.get("group_tag") or "").strip(),
                 )
             )
         return result
@@ -724,8 +830,68 @@ class AccountStore:
         tmp_path.replace(self.path)
 
 
-def arrange_roblox_windows(pids: list[int], pid_titles: dict[int, str] | None = None) -> int:
-    """Tile visible main Roblox windows in a balanced grid inside the Windows work area."""
+def list_monitors() -> list[dict[str, Any]]:
+    """Enumerate connected Windows displays (work area), sorting Primary monitor first."""
+    fallback = [{"index": 0, "primary": True, "left": 0, "top": 0, "width": 1920, "height": 1040, "label": "Primary (1920x1040)"}]
+    if os.name != "nt" or _user32 is None or wintypes is None:
+        return fallback
+
+    monitors: list[dict[str, Any]] = []
+    mon_enum_proc = ctypes.WINFUNCTYPE(
+        ctypes.c_bool, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(_RECT), wintypes.LPARAM
+    )
+
+    def _mon_cb(hmon: int, _hdc: int, _lprect: Any, _lparam: int) -> bool:
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            w = max(320, info.rcWork.right - info.rcWork.left)
+            h = max(240, info.rcWork.bottom - info.rcWork.top)
+            is_prim = bool(info.dwFlags & 1)
+            monitors.append(
+                {
+                    "primary": is_prim,
+                    "left": int(info.rcWork.left),
+                    "top": int(info.rcWork.top),
+                    "width": int(w),
+                    "height": int(h),
+                }
+            )
+        return True
+
+    try:
+        _user32.EnumDisplayMonitors(None, None, mon_enum_proc(_mon_cb), 0)
+    except Exception:
+        return fallback
+
+    if not monitors:
+        work = _RECT(0, 0, 1920, 1040)
+        try:
+            _user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(work), 0)
+            w = max(320, work.right - work.left)
+            h = max(240, work.bottom - work.top)
+            return [{"index": 0, "primary": True, "left": int(work.left), "top": int(work.top), "width": int(w), "height": int(h), "label": f"Primary ({w}x{h})"}]
+        except Exception:
+            return fallback
+
+    monitors.sort(key=lambda m: (not m["primary"], m["left"], m["top"]))
+    for idx, m in enumerate(monitors):
+        m["index"] = idx
+        tag = "Primary" if m["primary"] else f"Monitor {idx + 1}"
+        m["label"] = f"{tag} ({m['width']}x{m['height']})"
+    return monitors
+
+
+def arrange_roblox_windows(
+    pids: list[int],
+    pid_titles: dict[int, str] | None = None,
+    *,
+    monitor_index: int = 0,
+    mode: str = "grid",
+    custom_width: int = 800,
+    custom_height: int = 600,
+) -> int:
+    """Tile or arrange visible main Roblox windows on the selected monitor work area."""
     if os.name != "nt" or _user32 is None or not pids:
         return 0
 
@@ -768,20 +934,43 @@ def arrange_roblox_windows(pids: list[int], pid_titles: dict[int, str] | None = 
     if not ordered_items:
         return 0
 
-    work = _RECT(0, 0, 1920, 1040)
-    _user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(work), 0)
-    work_x = work.left
-    work_y = work.top
-    work_w = max(320, work.right - work.left)
-    work_h = max(240, work.bottom - work.top)
+    mons = list_monitors()
+    mon = mons[min(max(0, int(monitor_index)), len(mons) - 1)]
+    work_x = mon["left"]
+    work_y = mon["top"]
+    work_w = max(320, mon["width"])
+    work_h = max(240, mon["height"])
 
     n = len(ordered_items)
+    arranged = 0
+    if mode == "custom_size":
+        win_w = max(320, min(int(custom_width or 800), work_w))
+        win_h = max(240, min(int(custom_height or 600), work_h))
+        cols = max(1, work_w // win_w)
+        rows = max(1, work_h // win_h)
+        per_page = cols * rows
+        for idx, (pid, hwnd) in enumerate(ordered_items):
+            slot_idx = idx % per_page
+            cascade = (idx // per_page) * 28
+            row = slot_idx // cols
+            col = slot_idx % cols
+            x = min(work_x + col * win_w + cascade, work_x + work_w - win_w)
+            y = min(work_y + row * win_h + cascade, work_y + work_h - win_h)
+            try:
+                _user32.ShowWindow(hwnd, _SW_RESTORE)
+                _user32.MoveWindow(hwnd, x, y, win_w, win_h, True)
+                if pid_titles and pid in pid_titles:
+                    _user32.SetWindowTextW(hwnd, f"Roblox — {pid_titles[pid]}")
+                arranged += 1
+            except OSError:
+                continue
+        return arranged
+
     cols = math.ceil(math.sqrt(n))
     rows = math.ceil(n / cols)
     cell_w = work_w // cols
     cell_h = work_h // rows
 
-    arranged = 0
     for idx, (pid, hwnd) in enumerate(ordered_items):
         row = idx // cols
         col = idx % cols
@@ -796,6 +985,41 @@ def arrange_roblox_windows(pids: list[int], pid_titles: dict[int, str] | None = 
         except OSError:
             continue
     return arranged
+
+
+def send_discord_webhook(
+    webhook_url: str,
+    title: str,
+    description: str,
+    *,
+    color: int = 0x22C55E,
+    opener: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Send a concise status embed to a Discord Webhook URL."""
+    url = (webhook_url or "").strip()
+    if not url.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+        return False, "Invalid Discord Webhook URL (must start with https://discord.com/api/webhooks/)"
+
+    payload = json.dumps(
+        {
+            "username": "Rainblox Watchdog",
+            "embeds": [{"title": title[:256], "description": description[:2000], "color": int(color)}],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "Rainblox/2.0"},
+        method="POST",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=6.0) as _resp:
+            return True, ""
+    except urllib.error.HTTPError as exc:
+        return False, f"Discord HTTP {exc.code}"
+    except Exception as exc:
+        return False, str(exc)
 
 
 def parse_target_override(raw: str, fallback_place_id: str) -> tuple[str, str]:

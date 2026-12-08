@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="app-token" content="__APP_TOKEN__" />
-  <title>บัญชี Roblox — Multi-Account &amp; Auto-Rejoin</title>
+  <title>Rainblox — Multi-Account &amp; Auto-Rejoin</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body>
+<body data-theme="emerald" data-density="card">
   <div class="app-shell">
     <!-- Top Bar -->
     <header class="topbar">
@@ -23,24 +23,22 @@
         </div>
         <div class="brand-text">
           <div class="brand-title-row">
-            <h1>บัญชี Roblox</h1>
+            <h1 data-i18n="appTitle">บัญชี Roblox</h1>
             <span class="count-badge" id="hdr-count">0</span>
           </div>
-          <p class="brand-subtitle">เปิดเซสชัน Roblox แยกกันพร้อม Auto-Rejoin อัตโนมัติ</p>
+          <p class="brand-subtitle" data-i18n="appSubtitle">เปิดเซสชัน Roblox แยกกันพร้อม Auto-Rejoin อัตโนมัติ</p>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <!-- Multi-Instance Toggle Pill -->
         <button type="button" class="pill-toggle" id="btn-multi-toggle" aria-pressed="false" title="สลับโหมดหลายอินสแตนซ์">
           <span class="status-dot" id="multi-lock-dot"></span>
-          <span class="pill-label">หลายอินสแตนซ์</span>
+          <span class="pill-label" data-i18n="multiInstance">หลายอินสแตนซ์</span>
           <span class="switch-track" aria-hidden="true">
             <span class="switch-thumb"></span>
           </span>
         </button>
 
-        <!-- Auto-Rejoin Watchdog Toggle Pill -->
         <button type="button" class="pill-toggle" id="btn-rejoin-toggle" aria-pressed="false" title="เปิด/ปิดระบบ Auto-Rejoin Watchdog">
           <span class="status-dot" id="rejoin-status-dot"></span>
           <span class="pill-label" id="rejoin-pill-text">Auto-Rejoin</span>
@@ -63,19 +61,19 @@
             <path d="M12 5v14"/>
             <path d="M5 12h14"/>
           </svg>
-          <span>เพิ่มบัญชี</span>
+          <span data-i18n="addAccount">เพิ่มบัญชี</span>
         </button>
       </div>
     </header>
 
-    <!-- Search + Filter + Sort Row -->
+    <!-- Search + Filter + Group + Sort Row -->
     <section class="toolbar-row" aria-label="ค้นหาและตัวกรอง">
       <div class="search-box">
         <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="11" cy="11" r="8"/>
           <path d="m21 21-4.3-4.3"/>
         </svg>
-        <input type="text" id="input-search" placeholder="ค้นหาบัญชี..." autocomplete="off" aria-label="ค้นหาบัญชี" />
+        <input type="text" id="input-search" placeholder="ค้นหาบัญชีหรือชื่อเกม..." autocomplete="off" aria-label="ค้นหาบัญชี" />
         <button type="button" class="search-clear hidden" id="btn-clear-search" aria-label="ล้างคำค้นหา">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
@@ -85,24 +83,30 @@
 
       <div class="filter-tabs" role="tablist" aria-label="กรองตามสถานะ">
         <button type="button" class="filter-tab active" data-filter="all" role="tab" aria-selected="true">
-          ทั้งหมด <span class="tab-count" id="cnt-all">0</span>
+          <span data-i18n="filterAll">ทั้งหมด</span> <span class="tab-count" id="cnt-all">0</span>
         </button>
         <button type="button" class="filter-tab" data-filter="running" role="tab" aria-selected="false">
-          กำลังทำงาน <span class="tab-count" id="cnt-running">0</span>
+          <span data-i18n="filterRunning">กำลังทำงาน</span> <span class="tab-count" id="cnt-running">0</span>
         </button>
         <button type="button" class="filter-tab" data-filter="idle" role="tab" aria-selected="false">
-          ว่าง <span class="tab-count" id="cnt-idle">0</span>
+          <span data-i18n="filterIdle">ว่าง</span> <span class="tab-count" id="cnt-idle">0</span>
         </button>
         <button type="button" class="filter-tab" data-filter="attention" role="tab" aria-selected="false">
-          ต้องตรวจสอบ <span class="tab-count" id="cnt-attention">0</span>
+          <span data-i18n="filterAttention">ต้องตรวจสอบ</span> <span class="tab-count" id="cnt-attention">0</span>
         </button>
+      </div>
+
+      <div class="sort-wrap hidden" id="group-filter-wrap">
+        <select id="select-group-filter" aria-label="กรองตามกลุ่ม">
+          <option value="">ทุกกลุ่ม</option>
+        </select>
       </div>
 
       <div class="sort-wrap">
         <select id="select-sort" aria-label="เรียงลำดับบัญชี">
-          <option value="recent">ใช้ล่าสุด</option>
-          <option value="name">ชื่อ A–Z</option>
-          <option value="status">สถานะ</option>
+          <option value="recent" data-i18n="sortRecent">ใช้ล่าสุด</option>
+          <option value="name" data-i18n="sortName">ชื่อ A–Z</option>
+          <option value="status" data-i18n="sortStatus">สถานะ</option>
         </select>
       </div>
     </section>
@@ -111,7 +115,7 @@
     <section class="queue-row" aria-label="จัดการคิวเปิดบัญชี">
       <label class="select-all-label">
         <input type="checkbox" id="chk-select-all" class="checkbox-custom" />
-        <span>เลือกบัญชีเพื่อเข้าคิวเปิด</span>
+        <span data-i18n="selectQueue">เลือกบัญชีเพื่อเข้าคิวเปิด</span>
         <span class="selected-pill hidden" id="selected-count-pill">0 ที่เลือก</span>
       </label>
 
@@ -128,17 +132,17 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <polygon points="6 4 20 12 6 20 6 4"/>
           </svg>
-          <span>เปิดบัญชีที่เลือก</span>
+          <span data-i18n="launchSelected">เปิดบัญชีที่เลือก</span>
         </button>
 
-        <button type="button" class="btn-ghost-pill" id="btn-tile-windows" title="จัดเรียงหน้าต่าง Roblox ทั้งหมดเป็นตาราง">
+        <button type="button" class="btn-ghost-pill" id="btn-tile-windows" title="จัดเรียงหน้าต่าง Roblox ทั้งหมด">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect width="7" height="7" x="3" y="3" rx="1"/>
             <rect width="7" height="7" x="14" y="3" rx="1"/>
             <rect width="7" height="7" x="14" y="14" rx="1"/>
             <rect width="7" height="7" x="3" y="14" rx="1"/>
           </svg>
-          <span>จัดเรียงจอ</span>
+          <span data-i18n="tileWindows">จัดเรียงจอ</span>
         </button>
       </div>
     </section>
@@ -152,13 +156,13 @@
             <div class="lane-title-group">
               <div class="lane-title-row">
                 <span class="status-dot" aria-hidden="true"></span>
-                <h2>ปิดทำงาน</h2>
+                <h2 data-i18n="laneInactive">ปิดทำงาน</h2>
                 <span class="count-badge" id="lane-inactive-count">0</span>
               </div>
-              <p class="lane-subtitle">ลากการ์ดมาที่นี่เพื่อหยุดพัก — Auto-Rejoin จะไม่เปิดหรือรีจอยน์ซ้ำ</p>
+              <p class="lane-subtitle" data-i18n="laneInactiveSub">ลากการ์ดมาที่นี่เพื่อหยุดพัก — Auto-Rejoin จะไม่เปิดหรือรีจอยน์ซ้ำ</p>
             </div>
             <button type="button" class="btn-ghost-pill lane-bulk-btn" id="btn-enable-all" title="ย้ายทุกบัญชีไปทำงาน">
-              <span>เปิดทั้งหมด →</span>
+              <span data-i18n="enableAll">เปิดทั้งหมด →</span>
             </button>
           </div>
           <div class="lane-cards" id="lane-inactive-cards"></div>
@@ -168,14 +172,14 @@
           <div class="lane-header">
             <div class="lane-title-group">
               <div class="lane-title-row">
-                <span class="status-dot green" aria-hidden="true"></span>
-                <h2>ทำงาน</h2>
+                <span class="status-dot accent-dot" aria-hidden="true"></span>
+                <h2 data-i18n="laneActive">ทำงาน</h2>
                 <span class="count-badge" id="lane-active-count">0</span>
               </div>
-              <p class="lane-subtitle">Auto-Rejoin เฝ้าดูและเปิด/รีจอยน์แยกหน้าต่างอัตโนมัติ</p>
+              <p class="lane-subtitle" data-i18n="laneActiveSub">Auto-Rejoin เฝ้าดูและเปิด/รีจอยน์แยกหน้าต่างอัตโนมัติ</p>
             </div>
             <button type="button" class="btn-ghost-pill lane-bulk-btn" id="btn-disable-all" title="ย้ายทุกบัญชีไปปิดทำงาน">
-              <span>← พักทั้งหมด</span>
+              <span data-i18n="disableAll">← พักทั้งหมด</span>
             </button>
           </div>
           <div class="lane-cards" id="lane-active-cards"></div>
@@ -193,25 +197,26 @@
               <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
             </svg>
           </div>
-          <h2>ยังไม่มีบัญชีในรายการ Multi-Account</h2>
-          <p>เพิ่มบัญชีด้วย Quick Login (รหัส 6 หลัก) หรือ Cookie เพื่อเปิดหลายจอพร้อมกัน และให้ Watchdog รีจอยน์แยกทีละจออัตโนมัติ</p>
+          <h2 data-i18n="emptyTitle">ยังไม่มีบัญชีในรายการ Multi-Account</h2>
+          <p data-i18n="emptyDesc">เพิ่มบัญชีด้วย Quick Login (รหัส 6 หลัก) หรือ Cookie เพื่อเปิดหลายจอพร้อมกัน และให้ Watchdog รีจอยน์แยกทีละจออัตโนมัติ</p>
           <div class="empty-actions">
             <button type="button" class="btn-primary-pill" id="btn-empty-add">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 5v14"/><path d="M5 12h14"/>
               </svg>
-              <span>เพิ่มบัญชีด้วย Quick Login</span>
+              <span data-i18n="emptyAddBtn">เพิ่มบัญชีด้วย Quick Login</span>
             </button>
+            <button type="button" class="btn-ghost-pill" id="btn-empty-wizard" data-i18n="openWizardBtn">ตัวช่วยตั้งค่าเริ่มต้น</button>
           </div>
 
           <div class="single-fallback-box" id="single-fallback-box">
             <div class="single-fallback-head">
-              <span class="single-title">โหมดเดี่ยว (Single-Account Watchdog)</span>
+              <span class="single-title" data-i18n="singleModeTitle">โหมดเดี่ยว (Single-Account Watchdog)</span>
               <span class="status-chip" id="single-status-chip">STOPPED</span>
             </div>
             <div class="single-meta" id="single-meta-text">พร้อมเฝ้าดูเซสชันหลัก</div>
             <div class="single-btns">
-              <button type="button" class="btn-secondary-pill" id="btn-single-rejoin">รีจอยน์เดี่ยวทันที</button>
+              <button type="button" class="btn-secondary-pill" id="btn-single-rejoin" data-i18n="singleRejoinBtn">รีจอยน์เดี่ยวทันที</button>
             </div>
           </div>
         </div>
@@ -237,7 +242,15 @@
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
             <path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/>
           </svg>
-          <span>บันทึกการทำงาน</span>
+          <span data-i18n="logsTab">บันทึกการทำงาน</span>
+        </button>
+
+        <button type="button" class="footer-link-btn" id="btn-open-appearance">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="18" height="14" x="3" y="3" rx="2"/>
+            <path d="M8 21h8"/><path d="M12 17v4"/>
+          </svg>
+          <span data-i18n="appearanceTab">ปรับแต่ง &amp; จอ</span>
         </button>
 
         <button type="button" class="footer-link-btn" id="btn-open-settings">
@@ -245,7 +258,7 @@
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
           </svg>
-          <span>ตั้งค่า Auto-Rejoin</span>
+          <span data-i18n="settingsTab">ตั้งค่า Auto-Rejoin</span>
         </button>
 
         <span class="priv-badge" id="footer-priv-badge">STANDARD</span>
@@ -253,13 +266,15 @@
     </footer>
   </div>
 
-  <!-- Slide-over Drawer: Auto-Rejoin Settings & Logs -->
+  <!-- Slide-over Drawer: 4 Tabs (Games & Rejoin, Appearance & Display, Alerts, Logs) -->
   <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
   <aside class="drawer hidden" id="side-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
     <div class="drawer-header">
       <div class="drawer-tabs" role="tablist">
-        <button type="button" class="drawer-tab active" data-drawer-tab="settings" id="drawer-title">ตั้งค่า Auto-Rejoin</button>
-        <button type="button" class="drawer-tab" data-drawer-tab="logs">บันทึกการทำงาน</button>
+        <button type="button" class="drawer-tab active" data-drawer-tab="settings" id="drawer-title" data-i18n="drawerTabSettings">เกม &amp; รีจอยน์</button>
+        <button type="button" class="drawer-tab" data-drawer-tab="appearance" data-i18n="drawerTabAppearance">ปรับแต่ง &amp; จอ</button>
+        <button type="button" class="drawer-tab" data-drawer-tab="alerts" data-i18n="drawerTabAlerts">แจ้งเตือน</button>
+        <button type="button" class="drawer-tab" data-drawer-tab="logs" data-i18n="drawerTabLogs">บันทึก</button>
       </div>
       <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="ปิดหน้าต่างตั้งค่า">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -269,79 +284,195 @@
     </div>
 
     <div class="drawer-body">
-      <!-- Settings Tab -->
+      <!-- Tab 1: Game Presets + Global Auto-Rejoin -->
       <form id="form-settings" class="drawer-panel">
+        <div class="section-card">
+          <div class="section-head">
+            <h3 data-i18n="gameLibraryTitle">คลังเกมโปรด (เลือกแยกต่อบัญชีได้)</h3>
+          </div>
+          <div class="lookup-row">
+            <input type="text" id="preset-lookup-input" class="field-input" placeholder="วาง URL เกมหรือ Place ID เช่น 2753915549" />
+            <button type="button" class="btn-secondary-pill" id="btn-preset-lookup" data-i18n="lookupBtn">ดึงข้อมูล</button>
+          </div>
+          <div class="preset-preview hidden" id="preset-preview">
+            <img id="preset-preview-img" class="preset-icon" alt="" />
+            <div class="preset-preview-info">
+              <strong id="preset-preview-name"></strong>
+              <span class="mono-muted" id="preset-preview-pid"></span>
+            </div>
+            <button type="button" class="btn-primary-pill small-pill" id="btn-preset-add" data-i18n="addToLibrary">เพิ่มเข้าคลัง</button>
+          </div>
+          <div class="preset-list" id="preset-list"></div>
+        </div>
+
         <div class="field-group">
-          <label for="cfg-place-id">Place ID เป้าหมายหลัก</label>
+          <label for="cfg-place-id" data-i18n="globalPlaceLabel">Place ID เป้าหมายหลัก (ค่าเริ่มต้น)</label>
           <input type="text" id="cfg-place-id" class="field-input mono" placeholder="8304191830" />
         </div>
 
         <div class="field-group">
-          <label for="cfg-ps-url">Private Server URL หรือ Code (ค่าเริ่มต้น)</label>
+          <label for="cfg-ps-url" data-i18n="globalPsLabel">Private Server URL หรือ Code (ค่าเริ่มต้น)</label>
           <input type="text" id="cfg-ps-url" class="field-input" placeholder="วางลิงก์ VIP หรือปล่อยว่างสำหรับเซิร์ฟเวอร์สาธารณะ" />
         </div>
 
         <div class="field-grid-2">
           <div class="field-group">
-            <label for="cfg-disc-grace">รอหลังหลุด (วินาที)</label>
+            <label for="cfg-disc-grace" data-i18n="discGraceLabel">รอหลังหลุด (วินาที)</label>
             <input type="number" id="cfg-disc-grace" class="field-input mono" min="1" />
           </div>
           <div class="field-group">
-            <label for="cfg-tp-grace">รอระหว่างเทเลพอร์ต (วินาที)</label>
+            <label for="cfg-tp-grace" data-i18n="tpGraceLabel">รอระหว่างเทเลพอร์ต (วินาที)</label>
             <input type="number" id="cfg-tp-grace" class="field-input mono" min="1" />
           </div>
           <div class="field-group">
-            <label for="cfg-cooldown">คูลดาวน์รีจอยน์ (วินาที)</label>
+            <label for="cfg-cooldown" data-i18n="cooldownLabel">คูลดาวน์รีจอยน์ (วินาที)</label>
             <input type="number" id="cfg-cooldown" class="field-input mono" min="1" />
           </div>
           <div class="field-group">
-            <label for="cfg-stagger">หน่วงคิวเปิดจอ (วินาที)</label>
+            <label for="cfg-stagger" data-i18n="staggerLabel">หน่วงคิวเปิดจอ (วินาที)</label>
             <input type="number" id="cfg-stagger" class="field-input mono" min="0" />
           </div>
         </div>
 
         <div class="switch-list">
           <label class="switch-row">
-            <span>ตรวจสอบอินเทอร์เน็ตก่อนรีจอยน์</span>
+            <span data-i18n="swRequireNet">ตรวจสอบอินเทอร์เน็ตก่อนรีจอยน์</span>
             <input type="checkbox" id="cfg-require-net" class="checkbox-custom" />
           </label>
           <label class="switch-row">
-            <span>เปิด Auto-Rejoin อัตโนมัติเมื่อเปิดแอป</span>
+            <span data-i18n="swAutostart">เปิด Auto-Rejoin อัตโนมัติเมื่อเปิดแอป</span>
             <input type="checkbox" id="cfg-autostart" class="checkbox-custom" />
           </label>
           <label class="switch-row">
-            <span>ปลดล็อกเปิดหลายอินสแตนซ์อัตโนมัติ</span>
+            <span data-i18n="swMultiInstance">ปลดล็อกเปิดหลายอินสแตนซ์อัตโนมัติ</span>
             <input type="checkbox" id="cfg-multi-instance" class="checkbox-custom" />
           </label>
           <label class="switch-row">
-            <span>จัดเรียงหน้าต่างอัตโนมัติเมื่อเข้าเกม</span>
+            <span data-i18n="swAutoTile">จัดเรียงหน้าต่างอัตโนมัติเมื่อเข้าเกม</span>
             <input type="checkbox" id="cfg-auto-tile" class="checkbox-custom" />
           </label>
         </div>
 
         <div class="drawer-utility-row">
-          <button type="button" class="btn-ghost-pill" id="btn-rejoin-all-drawer">รีจอยน์ทุกบัญชีตอนนี้</button>
-          <button type="button" class="btn-ghost-pill" id="btn-copy-luau">คัดลอก Luau</button>
-          <button type="button" class="btn-amber-pill hidden" id="btn-run-admin">เปิดแบบ Admin</button>
+          <button type="button" class="btn-ghost-pill" id="btn-rejoin-all-drawer" data-i18n="rejoinAllBtn">รีจอยน์ทุกบัญชีตอนนี้</button>
+          <button type="button" class="btn-ghost-pill" id="btn-copy-luau" data-i18n="copyLuauBtn">คัดลอก Luau</button>
+          <button type="button" class="btn-amber-pill hidden" id="btn-run-admin" data-i18n="runAdminBtn">เปิดแบบ Admin</button>
         </div>
 
         <div class="drawer-footer">
-          <button type="submit" class="btn-primary-pill full-width" id="btn-save-settings">บันทึกการตั้งค่า</button>
+          <button type="submit" class="btn-primary-pill full-width" id="btn-save-settings" data-i18n="saveSettingsBtn">บันทึกการตั้งค่า</button>
         </div>
       </form>
 
-      <!-- Logs Tab -->
+      <!-- Tab 2: Personalization & Display Layout -->
+      <div id="panel-appearance" class="drawer-panel hidden">
+        <div class="section-card">
+          <div class="field-group">
+            <label for="cfg-language" data-i18n="languageLabel">ภาษาของแอป (Language)</label>
+            <select id="cfg-language" class="field-input">
+              <option value="th">ไทย (Thai)</option>
+              <option value="en">English</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label data-i18n="densityLabel">ความหนาแน่นมุมมอง (View Density)</label>
+            <div class="segmented-3" id="density-picker">
+              <button type="button" class="seg-btn active" data-density-opt="card">Card</button>
+              <button type="button" class="seg-btn" data-density-opt="compact">Compact</button>
+              <button type="button" class="seg-btn" data-density-opt="list">List</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label data-i18n="themeLabel">โทนสีเน้น (Accent Theme)</label>
+            <div class="theme-swatches" id="theme-picker">
+              <button type="button" class="swatch-btn active" data-theme-opt="emerald" title="Emerald"><span class="swatch-dot" style="background:#22c55e"></span>Emerald</button>
+              <button type="button" class="swatch-btn" data-theme-opt="violet" title="Violet"><span class="swatch-dot" style="background:#8b5cf6"></span>Violet</button>
+              <button type="button" class="swatch-btn" data-theme-opt="sky" title="Sky"><span class="swatch-dot" style="background:#38bdf8"></span>Sky</button>
+              <button type="button" class="swatch-btn" data-theme-opt="amber" title="Amber"><span class="swatch-dot" style="background:#f59e0b"></span>Amber</button>
+              <button type="button" class="swatch-btn" data-theme-opt="mono" title="Mono"><span class="swatch-dot" style="background:#e5e7eb"></span>Mono</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-head">
+            <h3 data-i18n="windowLayoutTitle">จัดวางหน้าต่าง Roblox (Window Layout)</h3>
+          </div>
+          <div class="field-group">
+            <label for="cfg-monitor" data-i18n="monitorLabel">หน้าจอเป้าหมาย (Monitor)</label>
+            <select id="cfg-monitor" class="field-input"></select>
+          </div>
+          <div class="field-group">
+            <label for="cfg-layout-mode" data-i18n="layoutModeLabel">รูปแบบการจัดเรียง</label>
+            <select id="cfg-layout-mode" class="field-input">
+              <option value="grid">Auto Grid (เต็มพื้นที่จอ)</option>
+              <option value="custom_size">Fixed Size (กำหนดขนาด W×H)</option>
+            </select>
+          </div>
+          <div class="field-grid-2" id="custom-size-row">
+            <div class="field-group">
+              <label for="cfg-win-w">Width (px)</label>
+              <input type="number" id="cfg-win-w" class="field-input mono" min="320" value="800" />
+            </div>
+            <div class="field-group">
+              <label for="cfg-win-h">Height (px)</label>
+              <input type="number" id="cfg-win-h" class="field-input mono" min="240" value="600" />
+            </div>
+          </div>
+          <div class="drawer-utility-row">
+            <button type="button" class="btn-secondary-pill" id="btn-tile-now-drawer" data-i18n="tileNowBtn">จัดเรียงจอทันที</button>
+            <button type="button" class="btn-primary-pill" id="btn-save-appearance" data-i18n="saveAppearanceBtn">บันทึกการปรับแต่ง</button>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-head">
+            <h3 data-i18n="backupTitle">ตั้งค่าเริ่มต้น &amp; สำรองข้อมูล (ไม่รวม Cookie)</h3>
+          </div>
+          <div class="drawer-utility-row">
+            <button type="button" class="btn-ghost-pill" id="btn-reopen-wizard" data-i18n="openWizardBtn">ตัวช่วยตั้งค่าเริ่มต้น</button>
+            <button type="button" class="btn-ghost-pill" id="btn-export-cfg" data-i18n="exportCfgBtn">Export ตั้งค่า</button>
+            <button type="button" class="btn-ghost-pill" id="btn-import-cfg" data-i18n="importCfgBtn">Import ตั้งค่า</button>
+            <input type="file" id="input-import-file" accept=".json" class="hidden" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Discord Webhook Alerts -->
+      <div id="panel-alerts" class="drawer-panel hidden">
+        <div class="section-card">
+          <div class="section-head">
+            <h3 data-i18n="discordTitle">แจ้งเตือนผ่าน Discord Webhook</h3>
+          </div>
+          <p class="helper-note" data-i18n="discordHint">ส่งข้อความเข้า Discord อัตโนมัติเมื่อไอดีหลุด/รีจอยน์, Cookie หมดอายุ, หรือครบจำนวนรีจอยน์สูงสุด</p>
+          <div class="field-group">
+            <label for="cfg-webhook-url">Discord Webhook URL</label>
+            <input type="url" id="cfg-webhook-url" class="field-input mono" placeholder="https://discord.com/api/webhooks/..." />
+          </div>
+          <div class="drawer-utility-row">
+            <button type="button" class="btn-secondary-pill" id="btn-test-webhook" data-i18n="testWebhookBtn">ทดสอบส่งแจ้งเตือน</button>
+            <button type="button" class="btn-primary-pill" id="btn-save-webhook" data-i18n="saveWebhookBtn">บันทึก Webhook</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Logs -->
       <div id="panel-logs" class="drawer-panel hidden">
         <div class="logs-toolbar">
-          <span class="logs-hint">อัปเดตสดอัตโนมัติทุก 2 วินาที</span>
-          <button type="button" class="btn-ghost-pill" id="btn-clear-logs">ล้างบันทึก</button>
+          <span class="logs-hint" data-i18n="logsHint">อัปเดตสดอัตโนมัติทุก 2 วินาที</span>
+          <div class="drawer-utility-row">
+            <button type="button" class="btn-ghost-pill" id="btn-copy-logs" data-i18n="copyLogsBtn">คัดลอก</button>
+            <button type="button" class="btn-ghost-pill" id="btn-clear-logs" data-i18n="clearLogsBtn">ล้างบันทึก</button>
+          </div>
         </div>
         <pre class="log-terminal" id="log-terminal"></pre>
       </div>
     </div>
   </aside>
 
-  <!-- Modal: Add / Edit Account -->
+  <!-- Modal: Add / Edit Account (Quick Login, Cookie, Per-Account Game & Rejoin Policy) -->
   <div class="modal-backdrop hidden" id="modal-account-backdrop"></div>
   <div class="modal hidden" id="modal-account" role="dialog" aria-modal="true" aria-labelledby="modal-account-title">
     <div class="modal-header">
@@ -354,24 +485,20 @@
     </div>
 
     <div class="modal-tabs" role="tablist">
-      <button type="button" class="modal-tab active" data-acc-tab="quick" role="tab" aria-selected="true">Quick Login (รหัส 6 หลัก)</button>
-      <button type="button" class="modal-tab" data-acc-tab="cookie" role="tab" aria-selected="false">วาง Cookie (.ROBLOSECURITY)</button>
+      <button type="button" class="modal-tab active" data-acc-tab="quick" role="tab" aria-selected="true" data-i18n="tabQuickLogin">Quick Login (6 หลัก)</button>
+      <button type="button" class="modal-tab" data-acc-tab="cookie" role="tab" aria-selected="false" data-i18n="tabCookie">Cookie / ข้อมูล</button>
+      <button type="button" class="modal-tab" data-acc-tab="policy" role="tab" aria-selected="false" data-i18n="tabPolicy">ตั้งค่าเกม &amp; รีจอยน์</button>
     </div>
 
     <div class="modal-body">
-      <!-- Shared Overrides -->
-      <div class="field-group">
-        <label for="acc-alias">ชื่อเรียก / Alias (ไม่บังคับ)</label>
-        <input type="text" id="acc-alias" class="field-input" placeholder="เช่น ไอดีหลัก, ฟาร์ม 1" />
-      </div>
       <div class="field-grid-2">
         <div class="field-group">
-          <label for="acc-place-override">Place ID เฉพาะบัญชี (ไม่บังคับ)</label>
-          <input type="text" id="acc-place-override" class="field-input mono" placeholder="ใช้ค่าหลักหากว่าง" />
+          <label for="acc-alias" data-i18n="accAliasLabel">ชื่อเรียก / Alias (ไม่บังคับ)</label>
+          <input type="text" id="acc-alias" class="field-input" placeholder="เช่น ไอดีหลัก, ฟาร์ม 1" />
         </div>
         <div class="field-group">
-          <label for="acc-ps-override">Private Server เฉพาะบัญชี</label>
-          <input type="text" id="acc-ps-override" class="field-input" placeholder="URL หรือ Code" />
+          <label for="acc-group-tag" data-i18n="accGroupLabel">กลุ่ม / Tag (ไม่บังคับ)</label>
+          <input type="text" id="acc-group-tag" class="field-input" placeholder="เช่น ทีมหลัก, AFK" />
         </div>
       </div>
 
@@ -390,7 +517,7 @@
         <p class="helper-note">นำรหัส 6 หลักไปกรอกที่เว็บ Roblox หรือแอปมือถือ (Settings → Quick Login) ระบบจะบันทึกบัญชีให้อัตโนมัติและเข้ารหัสด้วย Windows DPAPI</p>
       </div>
 
-      <!-- Tab 2: Cookie -->
+      <!-- Tab 2: Cookie & Basic Info -->
       <form id="acc-panel-cookie" class="hidden">
         <div class="field-group">
           <label for="acc-cookie-input" id="lbl-acc-cookie">.ROBLOSECURITY Cookie</label>
@@ -401,7 +528,7 @@
         </div>
 
         <label class="switch-row">
-          <span>เปิดใช้งานใน Auto-Rejoin Watchdog</span>
+          <span data-i18n="accEnabledLabel">เปิดใช้งานใน Auto-Rejoin Watchdog</span>
           <input type="checkbox" id="acc-enabled" class="checkbox-custom" checked />
         </label>
 
@@ -412,6 +539,166 @@
           <button type="submit" class="btn-primary-pill" id="btn-save-cookie">บันทึกบัญชี</button>
         </div>
       </form>
+
+      <!-- Tab 3: Per-Account Game & Auto-Rejoin Policy -->
+      <div id="acc-panel-policy" class="hidden">
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label for="acc-game-preset" data-i18n="accPresetLabel">เลือกเกมจากคลัง</label>
+            <select id="acc-game-preset" class="field-input"></select>
+          </div>
+          <div class="field-group">
+            <label for="acc-join-mode" data-i18n="accJoinModeLabel">โหมดเข้าเซิร์ฟเวอร์</label>
+            <select id="acc-join-mode" class="field-input">
+              <option value="auto">Auto (VIP ถ้ามี / Public)</option>
+              <option value="public">Public Server เท่านั้น</option>
+              <option value="private">Private Server (VIP)</option>
+              <option value="job">JobId เฉพาะเซิร์ฟ</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label for="acc-place-override">Place ID เฉพาะบัญชี (ไม่บังคับ)</label>
+            <input type="text" id="acc-place-override" class="field-input mono" placeholder="เว้นว่าง = ใช้จากเกมที่เลือก" />
+          </div>
+          <div class="field-group">
+            <label for="acc-ps-override">Private Server เฉพาะบัญชี</label>
+            <input type="text" id="acc-ps-override" class="field-input" placeholder="URL หรือ Code" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="acc-job-id">JobId เฉพาะบัญชี (ใช้เมื่อโหมดเป็น JobId)</label>
+          <input type="text" id="acc-job-id" class="field-input mono" placeholder="เช่น job-uuid-..." />
+        </div>
+
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label for="acc-disc-grace">รอหลังหลุด (วิ · ว่าง=ค่าหลัก)</label>
+            <input type="number" id="acc-disc-grace" class="field-input mono" min="1" placeholder="ค่าหลัก" />
+          </div>
+          <div class="field-group">
+            <label for="acc-tp-grace">รอเทเลพอร์ต (วิ · ว่าง=ค่าหลัก)</label>
+            <input type="number" id="acc-tp-grace" class="field-input mono" min="1" placeholder="ค่าหลัก" />
+          </div>
+          <div class="field-group">
+            <label for="acc-cooldown">คูลดาวน์ (วิ · ว่าง=ค่าหลัก)</label>
+            <input type="number" id="acc-cooldown" class="field-input mono" min="1" placeholder="ค่าหลัก" />
+          </div>
+          <div class="field-group">
+            <label for="acc-join-timeout">โหลดเกมหมดเวลา (วิ · ว่าง=ค่าหลัก)</label>
+            <input type="number" id="acc-join-timeout" class="field-input mono" min="1" placeholder="ค่าหลัก" />
+          </div>
+          <div class="field-group">
+            <label for="acc-max-retries">พักอัตโนมัติถ้าพลาดติดกัน (0=ไม่จำกัด)</label>
+            <input type="number" id="acc-max-retries" class="field-input mono" min="0" value="0" />
+          </div>
+          <div class="field-group">
+            <label for="acc-periodic-min">รีสตาร์ทกันค้างทุก (นาที · 0=ปิด)</label>
+            <input type="number" id="acc-periodic-min" class="field-input mono" min="0" value="0" />
+          </div>
+        </div>
+
+        <p class="form-error hidden" id="acc-policy-error"></p>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost-pill" id="btn-policy-back">กลับ</button>
+          <button type="button" class="btn-primary-pill hidden" id="btn-save-policy">บันทึกการตั้งค่าบัญชี</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: First-Run Setup Wizard (3 Steps) -->
+  <div class="modal-backdrop hidden" id="modal-wizard-backdrop"></div>
+  <div class="modal hidden" id="modal-wizard" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
+    <div class="modal-header">
+      <h2 id="wizard-title">ตั้งค่าเริ่มต้น Rainblox (1/3)</h2>
+      <button type="button" class="icon-btn" id="btn-close-wizard" aria-label="ข้าม">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <div class="wizard-steps-bar">
+        <span class="wiz-step active" data-wiz-dot="1">1. หน้าตา &amp; ภาษา</span>
+        <span class="wiz-step" data-wiz-dot="2">2. เกมเป้าหมายหลัก</span>
+        <span class="wiz-step" data-wiz-dot="3">3. พร้อมใช้งาน</span>
+      </div>
+
+      <!-- Step 1 -->
+      <div id="wiz-step-1" class="drawer-panel">
+        <div class="field-group">
+          <label for="wiz-language">เลือกภาษา (Language)</label>
+          <select id="wiz-language" class="field-input">
+            <option value="th">ไทย (Thai)</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label>ความหนาแน่นมุมมอง</label>
+          <div class="segmented-3" id="wiz-density-picker">
+            <button type="button" class="seg-btn active" data-wiz-density="card">Card</button>
+            <button type="button" class="seg-btn" data-wiz-density="compact">Compact</button>
+            <button type="button" class="seg-btn" data-wiz-density="list">List</button>
+          </div>
+        </div>
+        <div class="field-group">
+          <label>โทนสีเน้น (Accent Theme)</label>
+          <div class="theme-swatches" id="wiz-theme-picker">
+            <button type="button" class="swatch-btn active" data-wiz-theme="emerald"><span class="swatch-dot" style="background:#22c55e"></span>Emerald</button>
+            <button type="button" class="swatch-btn" data-wiz-theme="violet"><span class="swatch-dot" style="background:#8b5cf6"></span>Violet</button>
+            <button type="button" class="swatch-btn" data-wiz-theme="sky"><span class="swatch-dot" style="background:#38bdf8"></span>Sky</button>
+            <button type="button" class="swatch-btn" data-wiz-theme="amber"><span class="swatch-dot" style="background:#f59e0b"></span>Amber</button>
+            <button type="button" class="swatch-btn" data-wiz-theme="mono"><span class="swatch-dot" style="background:#e5e7eb"></span>Mono</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Step 2 -->
+      <div id="wiz-step-2" class="drawer-panel hidden">
+        <div class="field-group">
+          <label for="wiz-game-input">วางลิงก์เกม Roblox หรือ Place ID</label>
+          <div class="lookup-row">
+            <input type="text" id="wiz-game-input" class="field-input" value="8304191830" placeholder="เช่น 2753915549 หรือ URL เกม" />
+            <button type="button" class="btn-secondary-pill" id="btn-wiz-lookup">ดึงข้อมูล</button>
+          </div>
+        </div>
+        <div class="preset-preview" id="wiz-game-preview">
+          <img id="wiz-preview-img" class="preset-icon hidden" alt="" />
+          <div class="preset-preview-info">
+            <strong id="wiz-preview-name">Anime Adventures</strong>
+            <span class="mono-muted" id="wiz-preview-pid">PlaceId: 8304191830</span>
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="wiz-ps-url">Private Server URL / Code (ไม่บังคับ)</label>
+          <input type="text" id="wiz-ps-url" class="field-input" placeholder="ปล่อยว่างหากเล่นเซิร์ฟสาธารณะ" />
+        </div>
+      </div>
+
+      <!-- Step 3 -->
+      <div id="wiz-step-3" class="drawer-panel hidden">
+        <div class="section-card">
+          <label class="switch-row">
+            <span>เปิดระบบหลายอินสแตนซ์ (Multi-Instance) อัตโนมัติ</span>
+            <input type="checkbox" id="wiz-multi-instance" class="checkbox-custom" checked />
+          </label>
+          <p class="helper-note" id="wiz-lock-info">สถานะตัวล็อก: พร้อมใช้งาน</p>
+        </div>
+        <p class="helper-note">หลังจากกดเสร็จสิ้น คุณสามารถเพิ่มบัญชีด้วย Quick Login (6 หลัก) และตั้งเกม/เวลา Auto-Rejoin แยกแต่ละไอดีได้ทันที</p>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn-ghost-pill" id="btn-wiz-prev">ย้อนกลับ</button>
+        <button type="button" class="btn-primary-pill" id="btn-wiz-next">ถัดไป</button>
+        <button type="button" class="btn-primary-pill hidden" id="btn-wiz-finish">เริ่มใช้งาน</button>
+        <button type="button" class="btn-secondary-pill hidden" id="btn-wiz-finish-add">เริ่มใช้งาน + เพิ่มบัญชี</button>
+      </div>
     </div>
   </div>
 
