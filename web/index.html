@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="app-token" content="__APP_TOKEN__" />
+  <title>บัญชี Roblox — Multi-Account &amp; Auto-Rejoin</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-avatar" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+            <circle cx="12" cy="7" r="4"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>บัญชี Roblox</h1>
+            <span class="count-badge" id="hdr-count">0</span>
+          </div>
+          <p class="brand-subtitle">เปิดเซสชัน Roblox แยกกันพร้อม Auto-Rejoin อัตโนมัติ</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <!-- Multi-Instance Toggle Pill -->
+        <button type="button" class="pill-toggle" id="btn-multi-toggle" aria-pressed="false" title="สลับโหมดหลายอินสแตนซ์">
+          <span class="status-dot" id="multi-lock-dot"></span>
+          <span class="pill-label">หลายอินสแตนซ์</span>
+          <span class="switch-track" aria-hidden="true">
+            <span class="switch-thumb"></span>
+          </span>
+        </button>
+
+        <!-- Auto-Rejoin Watchdog Toggle Pill -->
+        <button type="button" class="pill-toggle" id="btn-rejoin-toggle" aria-pressed="false" title="เปิด/ปิดระบบ Auto-Rejoin Watchdog">
+          <span class="status-dot" id="rejoin-status-dot"></span>
+          <span class="pill-label" id="rejoin-pill-text">Auto-Rejoin</span>
+          <span class="switch-track" aria-hidden="true">
+            <span class="switch-thumb"></span>
+          </span>
+        </button>
+
+        <button type="button" class="icon-btn" id="btn-refresh" aria-label="รีเฟรชสถานะ" title="รีเฟรชสถานะ">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+            <path d="M3 3v5h5"/>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+            <path d="M16 16h5v5"/>
+          </svg>
+        </button>
+
+        <button type="button" class="btn-primary-pill" id="btn-add-account">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 5v14"/>
+            <path d="M5 12h14"/>
+          </svg>
+          <span>เพิ่มบัญชี</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Search + Filter + Sort Row -->
+    <section class="toolbar-row" aria-label="ค้นหาและตัวกรอง">
+      <div class="search-box">
+        <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"/>
+          <path d="m21 21-4.3-4.3"/>
+        </svg>
+        <input type="text" id="input-search" placeholder="ค้นหาบัญชี..." autocomplete="off" aria-label="ค้นหาบัญชี" />
+        <button type="button" class="search-clear hidden" id="btn-clear-search" aria-label="ล้างคำค้นหา">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="filter-tabs" role="tablist" aria-label="กรองตามสถานะ">
+        <button type="button" class="filter-tab active" data-filter="all" role="tab" aria-selected="true">
+          ทั้งหมด <span class="tab-count" id="cnt-all">0</span>
+        </button>
+        <button type="button" class="filter-tab" data-filter="running" role="tab" aria-selected="false">
+          กำลังทำงาน <span class="tab-count" id="cnt-running">0</span>
+        </button>
+        <button type="button" class="filter-tab" data-filter="idle" role="tab" aria-selected="false">
+          ว่าง <span class="tab-count" id="cnt-idle">0</span>
+        </button>
+        <button type="button" class="filter-tab" data-filter="attention" role="tab" aria-selected="false">
+          ต้องตรวจสอบ <span class="tab-count" id="cnt-attention">0</span>
+        </button>
+      </div>
+
+      <div class="sort-wrap">
+        <select id="select-sort" aria-label="เรียงลำดับบัญชี">
+          <option value="recent">ใช้ล่าสุด</option>
+          <option value="name">ชื่อ A–Z</option>
+          <option value="status">สถานะ</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- Batch Queue & Target Override Bar -->
+    <section class="queue-row" aria-label="จัดการคิวเปิดบัญชี">
+      <label class="select-all-label">
+        <input type="checkbox" id="chk-select-all" class="checkbox-custom" />
+        <span>เลือกบัญชีเพื่อเข้าคิวเปิด</span>
+        <span class="selected-pill hidden" id="selected-count-pill">0 ที่เลือก</span>
+      </label>
+
+      <div class="queue-actions">
+        <div class="target-override-box">
+          <svg class="target-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="18" height="14" x="3" y="5" rx="2"/>
+            <path d="M7 15h10"/>
+          </svg>
+          <input type="text" id="input-target-override" placeholder="กำหนดเป้าหมายแทน · Place ID หรือ URL เกม" autocomplete="off" aria-label="กำหนดเป้าหมายแทน Place ID หรือ URL เกม" />
+        </div>
+
+        <button type="button" class="btn-secondary-pill" id="btn-launch-selected" disabled>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+          <span>เปิดบัญชีที่เลือก</span>
+        </button>
+
+        <button type="button" class="btn-ghost-pill" id="btn-tile-windows" title="จัดเรียงหน้าต่าง Roblox ทั้งหมดเป็นตาราง">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="7" height="7" x="3" y="3" rx="1"/>
+            <rect width="7" height="7" x="14" y="3" rx="1"/>
+            <rect width="7" height="7" x="14" y="14" rx="1"/>
+            <rect width="7" height="7" x="3" y="14" rx="1"/>
+          </svg>
+          <span>จัดเรียงจอ</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Main Content Area -->
+    <main class="main-stage">
+      <!-- 2-Column Drag & Drop Split Board -->
+      <div class="board-lanes hidden" id="board-lanes">
+        <section class="board-lane lane-inactive" id="zone-inactive" data-zone="inactive" aria-label="ปิดทำงาน">
+          <div class="lane-header">
+            <div class="lane-title-group">
+              <div class="lane-title-row">
+                <span class="status-dot" aria-hidden="true"></span>
+                <h2>ปิดทำงาน</h2>
+                <span class="count-badge" id="lane-inactive-count">0</span>
+              </div>
+              <p class="lane-subtitle">ลากการ์ดมาที่นี่เพื่อหยุดพัก — Auto-Rejoin จะไม่เปิดหรือรีจอยน์ซ้ำ</p>
+            </div>
+            <button type="button" class="btn-ghost-pill lane-bulk-btn" id="btn-enable-all" title="ย้ายทุกบัญชีไปทำงาน">
+              <span>เปิดทั้งหมด →</span>
+            </button>
+          </div>
+          <div class="lane-cards" id="lane-inactive-cards"></div>
+        </section>
+
+        <section class="board-lane lane-active" id="zone-active" data-zone="active" aria-label="ทำงาน">
+          <div class="lane-header">
+            <div class="lane-title-group">
+              <div class="lane-title-row">
+                <span class="status-dot green" aria-hidden="true"></span>
+                <h2>ทำงาน</h2>
+                <span class="count-badge" id="lane-active-count">0</span>
+              </div>
+              <p class="lane-subtitle">Auto-Rejoin เฝ้าดูและเปิด/รีจอยน์แยกหน้าต่างอัตโนมัติ</p>
+            </div>
+            <button type="button" class="btn-ghost-pill lane-bulk-btn" id="btn-disable-all" title="ย้ายทุกบัญชีไปปิดทำงาน">
+              <span>← พักทั้งหมด</span>
+            </button>
+          </div>
+          <div class="lane-cards" id="lane-active-cards"></div>
+        </section>
+      </div>
+
+      <!-- Empty / Single-Account Fallback Panel -->
+      <section class="empty-state hidden" id="empty-state">
+        <div class="empty-card">
+          <div class="empty-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+              <circle cx="9" cy="7" r="4"/>
+              <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>
+          </div>
+          <h2>ยังไม่มีบัญชีในรายการ Multi-Account</h2>
+          <p>เพิ่มบัญชีด้วย Quick Login (รหัส 6 หลัก) หรือ Cookie เพื่อเปิดหลายจอพร้อมกัน และให้ Watchdog รีจอยน์แยกทีละจออัตโนมัติ</p>
+          <div class="empty-actions">
+            <button type="button" class="btn-primary-pill" id="btn-empty-add">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5v14"/><path d="M5 12h14"/>
+              </svg>
+              <span>เพิ่มบัญชีด้วย Quick Login</span>
+            </button>
+          </div>
+
+          <div class="single-fallback-box" id="single-fallback-box">
+            <div class="single-fallback-head">
+              <span class="single-title">โหมดเดี่ยว (Single-Account Watchdog)</span>
+              <span class="status-chip" id="single-status-chip">STOPPED</span>
+            </div>
+            <div class="single-meta" id="single-meta-text">พร้อมเฝ้าดูเซสชันหลัก</div>
+            <div class="single-btns">
+              <button type="button" class="btn-secondary-pill" id="btn-single-rejoin">รีจอยน์เดี่ยวทันที</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Status Bar -->
+    <footer class="bottom-bar">
+      <div class="bottom-left">
+        <span class="live-indicator">
+          <span class="status-dot" id="footer-running-dot"></span>
+          <span id="footer-running-text">กำลังทำงาน 0</span>
+        </span>
+        <span class="divider-dot" aria-hidden="true">·</span>
+        <span class="footer-rejoin" id="footer-rejoin-text">Auto-Rejoin: ปิดอยู่</span>
+        <span class="divider-dot" aria-hidden="true">·</span>
+        <span class="mono-muted" id="footer-version">version-...</span>
+      </div>
+
+      <div class="bottom-right">
+        <button type="button" class="footer-link-btn" id="btn-open-logs">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/>
+          </svg>
+          <span>บันทึกการทำงาน</span>
+        </button>
+
+        <button type="button" class="footer-link-btn" id="btn-open-settings">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          <span>ตั้งค่า Auto-Rejoin</span>
+        </button>
+
+        <span class="priv-badge" id="footer-priv-badge">STANDARD</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Slide-over Drawer: Auto-Rejoin Settings & Logs -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="side-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-header">
+      <div class="drawer-tabs" role="tablist">
+        <button type="button" class="drawer-tab active" data-drawer-tab="settings" id="drawer-title">ตั้งค่า Auto-Rejoin</button>
+        <button type="button" class="drawer-tab" data-drawer-tab="logs">บันทึกการทำงาน</button>
+      </div>
+      <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="ปิดหน้าต่างตั้งค่า">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Settings Tab -->
+      <form id="form-settings" class="drawer-panel">
+        <div class="field-group">
+          <label for="cfg-place-id">Place ID เป้าหมายหลัก</label>
+          <input type="text" id="cfg-place-id" class="field-input mono" placeholder="8304191830" />
+        </div>
+
+        <div class="field-group">
+          <label for="cfg-ps-url">Private Server URL หรือ Code (ค่าเริ่มต้น)</label>
+          <input type="text" id="cfg-ps-url" class="field-input" placeholder="วางลิงก์ VIP หรือปล่อยว่างสำหรับเซิร์ฟเวอร์สาธารณะ" />
+        </div>
+
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label for="cfg-disc-grace">รอหลังหลุด (วินาที)</label>
+            <input type="number" id="cfg-disc-grace" class="field-input mono" min="1" />
+          </div>
+          <div class="field-group">
+            <label for="cfg-tp-grace">รอระหว่างเทเลพอร์ต (วินาที)</label>
+            <input type="number" id="cfg-tp-grace" class="field-input mono" min="1" />
+          </div>
+          <div class="field-group">
+            <label for="cfg-cooldown">คูลดาวน์รีจอยน์ (วินาที)</label>
+            <input type="number" id="cfg-cooldown" class="field-input mono" min="1" />
+          </div>
+          <div class="field-group">
+            <label for="cfg-stagger">หน่วงคิวเปิดจอ (วินาที)</label>
+            <input type="number" id="cfg-stagger" class="field-input mono" min="0" />
+          </div>
+        </div>
+
+        <div class="switch-list">
+          <label class="switch-row">
+            <span>ตรวจสอบอินเทอร์เน็ตก่อนรีจอยน์</span>
+            <input type="checkbox" id="cfg-require-net" class="checkbox-custom" />
+          </label>
+          <label class="switch-row">
+            <span>เปิด Auto-Rejoin อัตโนมัติเมื่อเปิดแอป</span>
+            <input type="checkbox" id="cfg-autostart" class="checkbox-custom" />
+          </label>
+          <label class="switch-row">
+            <span>ปลดล็อกเปิดหลายอินสแตนซ์อัตโนมัติ</span>
+            <input type="checkbox" id="cfg-multi-instance" class="checkbox-custom" />
+          </label>
+          <label class="switch-row">
+            <span>จัดเรียงหน้าต่างอัตโนมัติเมื่อเข้าเกม</span>
+            <input type="checkbox" id="cfg-auto-tile" class="checkbox-custom" />
+          </label>
+        </div>
+
+        <div class="drawer-utility-row">
+          <button type="button" class="btn-ghost-pill" id="btn-rejoin-all-drawer">รีจอยน์ทุกบัญชีตอนนี้</button>
+          <button type="button" class="btn-ghost-pill" id="btn-copy-luau">คัดลอก Luau</button>
+          <button type="button" class="btn-amber-pill hidden" id="btn-run-admin">เปิดแบบ Admin</button>
+        </div>
+
+        <div class="drawer-footer">
+          <button type="submit" class="btn-primary-pill full-width" id="btn-save-settings">บันทึกการตั้งค่า</button>
+        </div>
+      </form>
+
+      <!-- Logs Tab -->
+      <div id="panel-logs" class="drawer-panel hidden">
+        <div class="logs-toolbar">
+          <span class="logs-hint">อัปเดตสดอัตโนมัติทุก 2 วินาที</span>
+          <button type="button" class="btn-ghost-pill" id="btn-clear-logs">ล้างบันทึก</button>
+        </div>
+        <pre class="log-terminal" id="log-terminal"></pre>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Modal: Add / Edit Account -->
+  <div class="modal-backdrop hidden" id="modal-account-backdrop"></div>
+  <div class="modal hidden" id="modal-account" role="dialog" aria-modal="true" aria-labelledby="modal-account-title">
+    <div class="modal-header">
+      <h2 id="modal-account-title">เพิ่มบัญชี Roblox</h2>
+      <button type="button" class="icon-btn" id="btn-close-account-modal" aria-label="ปิดหน้าต่าง">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="modal-tabs" role="tablist">
+      <button type="button" class="modal-tab active" data-acc-tab="quick" role="tab" aria-selected="true">Quick Login (รหัส 6 หลัก)</button>
+      <button type="button" class="modal-tab" data-acc-tab="cookie" role="tab" aria-selected="false">วาง Cookie (.ROBLOSECURITY)</button>
+    </div>
+
+    <div class="modal-body">
+      <!-- Shared Overrides -->
+      <div class="field-group">
+        <label for="acc-alias">ชื่อเรียก / Alias (ไม่บังคับ)</label>
+        <input type="text" id="acc-alias" class="field-input" placeholder="เช่น ไอดีหลัก, ฟาร์ม 1" />
+      </div>
+      <div class="field-grid-2">
+        <div class="field-group">
+          <label for="acc-place-override">Place ID เฉพาะบัญชี (ไม่บังคับ)</label>
+          <input type="text" id="acc-place-override" class="field-input mono" placeholder="ใช้ค่าหลักหากว่าง" />
+        </div>
+        <div class="field-group">
+          <label for="acc-ps-override">Private Server เฉพาะบัญชี</label>
+          <input type="text" id="acc-ps-override" class="field-input" placeholder="URL หรือ Code" />
+        </div>
+      </div>
+
+      <!-- Tab 1: Quick Login -->
+      <div id="acc-panel-quick">
+        <div class="ql-box">
+          <span class="ql-caption">รหัสยืนยัน Quick Login แบบใช้ครั้งเดียว</span>
+          <div class="ql-code" id="ql-code-display">--- ---</div>
+          <p class="ql-status" id="ql-status-text">กำลังสร้างรหัส Quick Login...</p>
+          <div class="ql-actions">
+            <button type="button" class="btn-ghost-pill" id="btn-ql-copy">คัดลอกรหัส</button>
+            <button type="button" class="btn-primary-pill" id="btn-ql-open-web">เปิดหน้ายืนยัน Roblox</button>
+            <button type="button" class="btn-ghost-pill" id="btn-ql-new">สร้างรหัสใหม่</button>
+          </div>
+        </div>
+        <p class="helper-note">นำรหัส 6 หลักไปกรอกที่เว็บ Roblox หรือแอปมือถือ (Settings → Quick Login) ระบบจะบันทึกบัญชีให้อัตโนมัติและเข้ารหัสด้วย Windows DPAPI</p>
+      </div>
+
+      <!-- Tab 2: Cookie -->
+      <form id="acc-panel-cookie" class="hidden">
+        <div class="field-group">
+          <label for="acc-cookie-input" id="lbl-acc-cookie">.ROBLOSECURITY Cookie</label>
+          <div class="secret-row">
+            <input type="password" id="acc-cookie-input" class="field-input mono" placeholder="_|WARNING:-DO-NOT-SHARE-THIS.|_..." autocomplete="off" />
+            <button type="button" class="btn-ghost-pill" id="btn-toggle-cookie-vis">แสดง</button>
+          </div>
+        </div>
+
+        <label class="switch-row">
+          <span>เปิดใช้งานใน Auto-Rejoin Watchdog</span>
+          <input type="checkbox" id="acc-enabled" class="checkbox-custom" checked />
+        </label>
+
+        <p class="form-error hidden" id="acc-cookie-error"></p>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost-pill" id="btn-cancel-cookie">ยกเลิก</button>
+          <button type="submit" class="btn-primary-pill" id="btn-save-cookie">บันทึกบัญชี</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Dialog (Delete / Unlock Multi) -->
+  <div class="modal-backdrop hidden" id="modal-confirm-backdrop"></div>
+  <div class="modal modal-sm hidden" id="modal-confirm" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-header">
+      <h2 id="confirm-title">ยืนยันการทำรายการ</h2>
+      <button type="button" class="icon-btn" id="btn-close-confirm" aria-label="ปิดหน้าต่าง">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="confirm-msg" id="confirm-message"></p>
+      <div class="modal-footer">
+        <button type="button" class="btn-ghost-pill" id="btn-confirm-cancel">ยกเลิก</button>
+        <button type="button" class="btn-danger-pill" id="btn-confirm-ok">ยืนยัน</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

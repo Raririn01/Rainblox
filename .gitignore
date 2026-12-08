@@ -1,0 +1,16 @@
+# Sensitive local account cookies (DPAPI-encrypted)
+accounts.json
+accounts.json.tmp
+
+# Python bytecode & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Windows shortcuts, browser profiles & logs
+*.lnk
+.edge_app_profile/
+*.log
+Thumbs.db
