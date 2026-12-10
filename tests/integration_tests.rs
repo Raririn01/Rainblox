@@ -340,10 +340,12 @@ impl WatchdogHooks for FakeHooks {
         &self,
         _pids: &[u32],
         _titles: &HashMap<u32, String>,
+        _pid_slots: &HashMap<u32, usize>,
         _monitor_index: usize,
         _mode: &str,
         _width: i32,
         _height: i32,
+        _gap_px: i32,
     ) -> usize {
         0
     }
@@ -540,10 +542,12 @@ impl WatchdogHooks for TimeHooks {
         &self,
         _pids: &[u32],
         _titles: &HashMap<u32, String>,
+        _pid_slots: &HashMap<u32, usize>,
         _monitor_index: usize,
         _mode: &str,
         _width: i32,
         _height: i32,
+        _gap_px: i32,
     ) -> usize {
         0
     }
@@ -819,4 +823,237 @@ fn test_comprehensive_roblox_error_codes_and_rate_limit() {
     assert!(!snap_280.accounts[0].enabled);
     assert_eq!(hooks.launches.lock().unwrap().len(), launches_before);
     guard.release();
+}
+
+#[test]
+fn test_snap_layout_geometry_all_modes_and_gaps() {
+    use rainblox::win32::compute_snap_rects;
+
+    let r_50 = compute_snap_rects("split_50_50", 0, 0, 1920, 1080, &[0, 1], 800, 600, 10);
+    assert_eq!(r_50, vec![(0, 0, 955, 1080), (965, 0, 955, 1080)]);
+
+    let r_65 = compute_snap_rects("split_65_35", 0, 0, 2000, 1000, &[0, 1], 800, 600, 0);
+    assert_eq!(r_65, vec![(0, 0, 1300, 1000), (1300, 0, 700, 1000)]);
+
+    let r_1_2 = compute_snap_rects("left_main_2_right", 0, 0, 1920, 1080, &[0, 1, 2], 800, 600, 0);
+    assert_eq!(
+        r_1_2,
+        vec![(0, 0, 960, 1080), (960, 0, 960, 540), (960, 540, 960, 540)]
+    );
+
+    let r_2x2 = compute_snap_rects("grid_2x2", 100, 50, 1600, 1000, &[0, 3], 800, 600, 0);
+    assert_eq!(r_2x2, vec![(100, 50, 800, 500), (900, 550, 800, 500)]);
+
+    let r_3 = compute_snap_rects("cols_3", 0, 0, 1800, 900, &[0, 1, 2], 800, 600, 0);
+    assert_eq!(r_3, vec![(0, 0, 600, 900), (600, 0, 600, 900), (1200, 0, 600, 900)]);
+
+    let r_cust = compute_snap_rects("custom_size", 0, 0, 1920, 1080, &[0, 1], 640, 480, 10);
+    assert_eq!(r_cust, vec![(0, 0, 640, 480), (650, 0, 640, 480)]);
+}
+
+#[test]
+fn test_client_app_settings_fps_cap_and_low_graphics_preserves_existing() {
+    use rainblox::win32::apply_roblox_client_settings;
+
+    let dir = TempDir::new("rbx_fflags");
+    let ver_dir = dir.path.join("version-deadbeef");
+    let exe = ver_dir.join("RobloxPlayerBeta.exe");
+    let cs_dir = ver_dir.join("ClientSettings");
+    fs::create_dir_all(&cs_dir).unwrap();
+    fs::write(&exe, b"stub").unwrap();
+    let json_path = cs_dir.join("ClientAppSettings.json");
+    fs::write(&json_path, r#"{"FFlagUserCustomFlag": 42}"#).unwrap();
+
+    let out_path = apply_roblox_client_settings(120, true, Some(&exe)).unwrap();
+    assert_eq!(out_path, json_path);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(parsed["FFlagUserCustomFlag"], 42);
+    assert_eq!(parsed["DFIntTaskSchedulerTargetFps"], 120);
+    assert_eq!(parsed["FFlagDisablePostFx"], true);
+    assert_eq!(parsed["FIntRenderShadowIntensity"], 0);
+
+    apply_roblox_client_settings(0, false, Some(&exe)).unwrap();
+    let cleared: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(cleared["FFlagUserCustomFlag"], 42);
+    assert!(cleared.get("DFIntTaskSchedulerTargetFps").is_none());
+    assert!(cleared.get("FFlagDisablePostFx").is_none());
+}
+
+struct FreezeHooks {
+    clock: Mutex<f64>,
+    pid_ctime: f64,
+    live_pids: Mutex<Vec<u32>>,
+    hung_pids: Mutex<Vec<u32>>,
+    killed: Mutex<Vec<u32>>,
+    launches: Mutex<Vec<u32>>,
+    log_dir: std::path::PathBuf,
+}
+
+impl WatchdogHooks for FreezeHooks {
+    fn get_pids(&self) -> Vec<u32> {
+        self.live_pids.lock().unwrap().clone()
+    }
+    fn get_visible_pids(&self, candidate_pids: &[u32]) -> Vec<u32> {
+        candidate_pids.to_vec()
+    }
+    fn get_pid_ctime(&self, _pid: u32) -> Option<f64> {
+        Some(self.pid_ctime)
+    }
+    fn kill_pid(&self, pid: u32) -> Result<(), String> {
+        self.live_pids.lock().unwrap().retain(|&p| p != pid);
+        self.hung_pids.lock().unwrap().retain(|&p| p != pid);
+        self.killed.lock().unwrap().push(pid);
+        Ok(())
+    }
+    fn launch_protocol(&self, uri: &str) -> Result<Option<u32>, String> {
+        let mut launches = self.launches.lock().unwrap();
+        let pid = 7100 + (launches.len() as u32);
+        launches.push(pid);
+        self.live_pids.lock().unwrap().push(pid);
+        let btid = uri
+            .split("browsertrackerid:")
+            .nth(1)
+            .and_then(|s| s.split('+').next())
+            .unwrap_or("0");
+        let log_path = self
+            .log_dir
+            .join(format!("0.750.0_20261210T14000{}_Player_{pid}_last.log", launches.len()));
+        fs::write(
+            log_path,
+            format!(
+                "[FLog::LogWin32BTId] websiteBTId is {btid}\n\
+                 ! Joining game 'g' place 8304191830 at 1.2.3.4\n\
+                 [DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n"
+            ),
+        )
+        .unwrap();
+        Ok(Some(pid))
+    }
+    fn check_internet(&self) -> bool {
+        true
+    }
+    fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError> {
+        Ok(format!("TKT_{cookie}"))
+    }
+    fn resolve_share_link(&self, _cookie: &str, _code: str_ref) -> (String, String) {
+        (String::new(), String::new())
+    }
+    fn is_pid_hung(&self, pid: u32) -> bool {
+        self.hung_pids.lock().unwrap().contains(&pid)
+    }
+    fn tile_windows(
+        &self,
+        _pids: &[u32],
+        _titles: &HashMap<u32, String>,
+        _pid_slots: &HashMap<u32, usize>,
+        _monitor_index: usize,
+        _mode: &str,
+        _width: i32,
+        _height: i32,
+        _gap_px: i32,
+    ) -> usize {
+        0
+    }
+    fn send_webhook(&self, _url: &str, _title: &str, _desc: &str, _color: u32) {}
+    fn clear_cookies(&self) -> bool {
+        true
+    }
+    fn clock_mono(&self) -> f64 {
+        *self.clock.lock().unwrap()
+    }
+    fn wall_clock(&self) -> f64 {
+        1_700_000_200.0 + *self.clock.lock().unwrap()
+    }
+    fn sleep(&self, _secs: f64) {}
+    fn player_exe(&self) -> String {
+        String::new()
+    }
+}
+
+#[test]
+fn test_freeze_guard_detects_hung_window_and_relaunches() {
+    let dir = TempDir::new("rbx_freeze");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("0.750.0_20261210T135900Z_Player_7001_last.log"),
+        "[FLog::Output] ! Joining game 'g' place 8304191830 at 1.2.3.4\n\
+         [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:8304191830, userid:777888, universeid:3183403065\n\
+         [DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n",
+    )
+    .unwrap();
+
+    let ts_live = chrono::NaiveDateTime::parse_from_str("20261210T135900", "%Y%m%dT%H%M%S")
+        .unwrap()
+        .and_utc()
+        .timestamp() as f64;
+    let hooks = Arc::new(FreezeHooks {
+        clock: Mutex::new(10.0),
+        pid_ctime: ts_live,
+        live_pids: Mutex::new(vec![7001]),
+        hung_pids: Mutex::new(vec![7001]),
+        killed: Mutex::new(Vec::new()),
+        launches: Mutex::new(Vec::new()),
+        log_dir: log_dir.clone(),
+    });
+
+    let acc = AccountProfile {
+        account_id: "frz1".to_string(),
+        username: "FreezeTester".to_string(),
+        user_id: "777888".to_string(),
+        encrypted_cookie: "e1".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.freeze_grace_sec = 15;
+    cfg.relaunch_cooldown_sec = 1;
+
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![format!(
+        "Local\\RbxTest_{}",
+        uuid::Uuid::new_v4().simple()
+    )])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        vec![acc],
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir),
+        0.0,
+    );
+
+    let s1 = engine.step();
+    assert_eq!(s1.accounts[0].status, "FROZEN");
+    assert!(hooks.killed.lock().unwrap().is_empty());
+
+    *hooks.clock.lock().unwrap() = 24.0;
+    let s2 = engine.step();
+    assert_eq!(s2.accounts[0].status, "FROZEN");
+    assert!(hooks.killed.lock().unwrap().is_empty());
+
+    *hooks.clock.lock().unwrap() = 26.0;
+    let s3 = engine.step();
+    assert_eq!(s3.accounts[0].status, "LAUNCHING");
+    assert_eq!(*hooks.killed.lock().unwrap(), vec![7001]);
+    assert_eq!(hooks.launches.lock().unwrap().len(), 1);
+    guard.release();
+}
+
+#[test]
+fn test_single_instance_app_guard_blocks_duplicate() {
+    use rainblox::win32::AppSingleInstanceGuard;
+
+    let mutex_name = format!("Local\\RainbloxTestApp_{}", uuid::Uuid::new_v4().simple());
+    let g1 = AppSingleInstanceGuard::acquire_named(&mutex_name).expect("first instance acquires");
+    assert!(
+        AppSingleInstanceGuard::acquire_named(&mutex_name).is_err(),
+        "second instance must be blocked while first is held"
+    );
+    drop(g1);
+    let g2 = AppSingleInstanceGuard::acquire_named(&mutex_name)
+        .expect("re-acquires cleanly after first instance drops");
+    drop(g2);
 }

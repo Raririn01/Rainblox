@@ -11,7 +11,10 @@ use rainblox::config::load_config;
 use rainblox::roblox_api::RobloxAuthClient;
 use rainblox::ui::RainbloxApp;
 use rainblox::watchdog::WatchdogController;
-use rainblox::win32::{attach_parent_console_if_cli, MultiInstanceGuard};
+use rainblox::win32::{
+    attach_parent_console_if_cli, bring_existing_rainblox_to_front, AppSingleInstanceGuard,
+    MultiInstanceGuard,
+};
 
 fn parse_arg_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find_map(|w| {
@@ -84,6 +87,18 @@ fn main() {
     let check_once = args.iter().any(|a| a == "--check-once");
     let autostart_flag = args.iter().any(|a| a == "--autostart");
 
+    let _app_instance_guard = if !check_once {
+        match AppSingleInstanceGuard::acquire() {
+            Ok(guard) => Some(guard),
+            Err(()) => {
+                let _ = bring_existing_rainblox_to_front();
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let cfg = load_config(&config_path);
     let store = AccountStore::new(&accounts_path);
     let auth = RobloxAuthClient::new();
@@ -100,6 +115,7 @@ fn main() {
         store.clone(),
         auth.clone(),
         Arc::clone(&multi_guard),
+        Some(base_dir.join("logs")),
     ));
 
     if check_once {

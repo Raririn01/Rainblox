@@ -11,5 +11,6 @@ config.json.tmp
 # Windows shortcuts, logs & OS metadata
 *.lnk
 *.log
+logs/
 .edge_app_profile/
 Thumbs.db

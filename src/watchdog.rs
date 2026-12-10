@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -19,9 +21,9 @@ use crate::log_parser::{
 use crate::roblox_api::{send_discord_webhook, RobloxApiError, RobloxAuthClient};
 use crate::win32::{
     arrange_roblox_windows, check_internet, clear_roblox_shared_cookies, default_log_dir,
-    find_roblox_player_exe, get_process_creation_time, get_roblox_pids,
-    get_visible_roblox_window_pids, is_admin, kill_roblox_pid, launch_roblox_protocol,
-    MultiInstanceGuard,
+    find_roblox_player_exe, focus_roblox_pid, get_process_creation_time, get_roblox_pids,
+    get_visible_roblox_window_pids, is_admin, is_roblox_pid_hung, kill_roblox_pid,
+    launch_roblox_protocol, MultiInstanceGuard,
 };
 
 pub trait WatchdogHooks: Send + Sync {
@@ -33,14 +35,22 @@ pub trait WatchdogHooks: Send + Sync {
     fn check_internet(&self) -> bool;
     fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError>;
     fn resolve_share_link(&self, cookie: &str, code: &str) -> (String, String);
+    fn is_pid_hung(&self, _pid: u32) -> bool {
+        false
+    }
+    fn focus_pid(&self, _pid: u32) -> bool {
+        false
+    }
     fn tile_windows(
         &self,
         pids: &[u32],
         titles: &HashMap<u32, String>,
+        pid_slots: &HashMap<u32, usize>,
         monitor_index: usize,
         mode: &str,
         width: i32,
         height: i32,
+        gap_px: i32,
     ) -> usize;
     fn send_webhook(&self, url: &str, title: &str, desc: &str, color: u32);
     fn clear_cookies(&self) -> bool;
@@ -89,16 +99,33 @@ impl WatchdogHooks for LiveWatchdogHooks {
     fn resolve_share_link(&self, cookie: &str, code: &str) -> (String, String) {
         self.auth.resolve_share_link(cookie, code)
     }
+    fn is_pid_hung(&self, pid: u32) -> bool {
+        is_roblox_pid_hung(pid)
+    }
+    fn focus_pid(&self, pid: u32) -> bool {
+        focus_roblox_pid(pid)
+    }
     fn tile_windows(
         &self,
         pids: &[u32],
         titles: &HashMap<u32, String>,
+        pid_slots: &HashMap<u32, usize>,
         monitor_index: usize,
         mode: &str,
         width: i32,
         height: i32,
+        gap_px: i32,
     ) -> usize {
-        arrange_roblox_windows(pids, titles, monitor_index, mode, width, height)
+        arrange_roblox_windows(
+            pids,
+            titles,
+            pid_slots,
+            monitor_index,
+            mode,
+            width,
+            height,
+            gap_px,
+        )
     }
     fn send_webhook(&self, url: &str, title: &str, desc: &str, color: u32) {
         if !url.trim().is_empty() {
@@ -152,6 +179,16 @@ pub struct AccountSnapshot {
     pub join_mode: String,
     pub periodic_restart_min: u32,
     pub max_retries: u32,
+    pub window_slot: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookieCheckItem {
+    pub account_id: String,
+    pub label: String,
+    pub valid: bool,
+    pub is_auth_error: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +219,7 @@ struct AccountSlot {
     last_relaunch_at: Option<f64>,
     extra_cooldown_until: Option<f64>,
     tray_since: Option<f64>,
+    hung_since: Option<f64>,
     offline_logged: bool,
     admin_warned: bool,
     auth_failed: bool,
@@ -218,6 +256,7 @@ impl AccountSlot {
             last_relaunch_at: None,
             extra_cooldown_until: None,
             tray_since: None,
+            hung_since: None,
             offline_logged: false,
             admin_warned: false,
             auth_failed: false,
@@ -628,6 +667,7 @@ impl WatchdogEngine {
                     }
                     s.pid = None;
                     s.tray_since = None;
+                    s.hung_since = None;
                     s.launch_btid.clear();
                     s.launched_wall = 0.0;
                 }
@@ -652,6 +692,7 @@ impl WatchdogEngine {
                     slot.log_path = None;
                     slot.pid = None;
                     slot.tray_since = None;
+                    slot.hung_since = None;
                     slot.launch_btid.clear();
                     slot.launched_wall = 0.0;
                 }
@@ -1096,6 +1137,7 @@ impl WatchdogEngine {
         }
         slot.admin_warned = false;
         slot.tray_since = None;
+        slot.hung_since = None;
         slot.auth_failed = false;
         slot.status = "LAUNCHING".to_string();
         slot.last_event = format!("Relaunched: {reason}");
@@ -1196,6 +1238,7 @@ impl WatchdogEngine {
                 join_mode: slot.profile.join_mode.clone(),
                 periodic_restart_min: slot.profile.periodic_restart_min,
                 max_retries: slot.profile.max_retries,
+                window_slot: slot.profile.window_slot,
             });
         }
         MultiWatchdogSnapshot {
@@ -1291,16 +1334,19 @@ impl WatchdogEngine {
                 self.slots[idx].status = "DISABLED".to_string();
                 self.slots[idx].last_event = "Disabled by user".to_string();
                 self.slots[idx].in_game_since = None;
+                self.slots[idx].hung_since = None;
                 continue;
             }
             if self.slots[idx].auth_failed {
                 self.slots[idx].status = "AUTH_ERROR".to_string();
                 self.slots[idx].in_game_since = None;
+                self.slots[idx].hung_since = None;
                 continue;
             }
 
             let Some(pid) = self.slots[idx].pid else {
                 self.slots[idx].tray_since = None;
+                self.slots[idx].hung_since = None;
                 self.slots[idx].in_game_since = None;
                 self.slots[idx].admin_warned = false;
                 if !self.slots[idx].launch_btid.is_empty() {
@@ -1330,6 +1376,7 @@ impl WatchdogEngine {
 
             if !vis_set.contains(&pid) {
                 self.slots[idx].in_game_since = None;
+                self.slots[idx].hung_since = None;
                 if self.slots[idx].tray_since.is_none() {
                     self.slots[idx].tray_since = Some(now);
                 }
@@ -1353,6 +1400,33 @@ impl WatchdogEngine {
             }
 
             self.slots[idx].tray_since = None;
+            let freeze_grace = self.config.freeze_grace_sec as f64;
+            if freeze_grace > 0.0 && self.hooks.is_pid_hung(pid) {
+                if self.slots[idx].hung_since.is_none() {
+                    self.slots[idx].hung_since = Some(now);
+                }
+                let hung_elapsed = (now - self.slots[idx].hung_since.unwrap_or(now)).max(0.0);
+                self.slots[idx].status = "FROZEN".to_string();
+                self.slots[idx].last_event = format!(
+                    "Window Not Responding ({}s/{}s)",
+                    hung_elapsed as u64, freeze_grace as u64
+                );
+                if hung_elapsed >= freeze_grace {
+                    self.trigger_slot_relaunch(
+                        idx,
+                        "Window frozen / Not Responding",
+                        now,
+                        true,
+                        false,
+                        false,
+                        "",
+                        "",
+                    );
+                }
+                continue;
+            }
+            self.slots[idx].hung_since = None;
+
             let prev_state = self.slots[idx].status.clone();
             let lp_opt = self.slots[idx].log_path.clone();
             if let Some(ref lp) = lp_opt {
@@ -1532,14 +1606,21 @@ impl WatchdogEngine {
                 .iter()
                 .filter_map(|s| s.pid.map(|p| (p, s.profile.label())))
                 .collect();
+            let pid_slots: HashMap<u32, usize> = self
+                .slots
+                .iter()
+                .filter_map(|s| s.pid.zip(s.profile.window_slot))
+                .collect();
             if !pids_to_tile.is_empty() {
                 let _ = self.hooks.tile_windows(
                     &pids_to_tile,
                     &titles,
+                    &pid_slots,
                     self.config.window_monitor,
                     &self.config.window_layout_mode,
                     self.config.window_width,
                     self.config.window_height,
+                    self.config.window_gap_px,
                 );
             }
         }
@@ -1601,6 +1682,7 @@ impl WatchdogEngine {
         }
         self.slots[idx].launch_btid.clear();
         self.slots[idx].launched_wall = 0.0;
+        self.slots[idx].hung_since = None;
         self.slots[idx].status = "DISABLED".to_string();
         self.slots[idx].last_event = "Stopped by user".to_string();
         let lbl = self.slots[idx].profile.label();
@@ -1630,16 +1712,67 @@ impl WatchdogEngine {
             .iter()
             .filter_map(|s| s.pid.map(|p| (p, s.profile.label())))
             .collect();
+        let pid_slots: HashMap<u32, usize> = self
+            .slots
+            .iter()
+            .filter_map(|s| s.pid.zip(s.profile.window_slot))
+            .collect();
         let count = self.hooks.tile_windows(
             &pids,
             &titles,
+            &pid_slots,
             self.config.window_monitor,
             &self.config.window_layout_mode,
             self.config.window_width,
             self.config.window_height,
+            self.config.window_gap_px,
         );
         self.emit_log(&format!("Arranged {count} Roblox windows."));
         count
+    }
+}
+
+fn persist_log_line(app_log_dir: Option<&Path>, line: &str) {
+    let Some(dir) = app_log_dir else {
+        return;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let filename = format!("rainblox-{}.log", Local::now().format("%Y-%m-%d"));
+    let path = dir.join(filename);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn prune_old_app_logs(dir: &Path, keep_days: u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = Duration::from_secs(keep_days.max(1) * 86_400);
+    let now = SystemTime::now();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !(name.starts_with("rainblox-") && name.ends_with(".log")) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(age) = now.duration_since(modified) {
+                    if age > cutoff {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1650,6 +1783,8 @@ pub struct WatchdogController {
     stop_flag: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
     store: AccountStore,
+    auth: RobloxAuthClient,
+    app_log_dir: Option<PathBuf>,
 }
 
 impl WatchdogController {
@@ -1658,9 +1793,14 @@ impl WatchdogController {
         store: AccountStore,
         auth: RobloxAuthClient,
         multi_guard: Arc<MultiInstanceGuard>,
+        app_log_dir: Option<PathBuf>,
     ) -> Self {
+        if let Some(ref dir) = app_log_dir {
+            let _ = fs::create_dir_all(dir);
+            prune_old_app_logs(dir, 7);
+        }
         let accounts = store.load();
-        let hooks: Arc<dyn WatchdogHooks> = Arc::new(LiveWatchdogHooks::new(auth));
+        let hooks: Arc<dyn WatchdogHooks> = Arc::new(LiveWatchdogHooks::new(auth.clone()));
         let mut engine =
             WatchdogEngine::new(config.clone(), accounts, hooks, {
                 let s = store.clone();
@@ -1669,13 +1809,16 @@ impl WatchdogController {
 
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(400)));
         let logs_sink = Arc::clone(&logs);
+        let dir_sink = app_log_dir.clone();
         let sink: LogSink = Arc::new(move |msg: &str| {
             let ts = Local::now().format("%H:%M:%S");
+            let formatted = format!("[{ts}] {msg}");
+            persist_log_line(dir_sink.as_deref(), &formatted);
             let mut g = logs_sink.lock().expect("logs mutex");
             if g.len() >= 400 {
                 g.pop_front();
             }
-            g.push_back(format!("[{ts}] {msg}"));
+            g.push_back(formatted);
         });
 
         let store_cb = store.clone();
@@ -1693,7 +1836,13 @@ impl WatchdogController {
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             store,
+            auth,
+            app_log_dir,
         }
+    }
+
+    pub fn log_dir_path(&self) -> Option<PathBuf> {
+        self.app_log_dir.clone()
     }
 
     pub fn snapshot(&self) -> MultiWatchdogSnapshot {
@@ -1745,11 +1894,13 @@ impl WatchdogController {
 
     pub fn append_log(&self, msg: &str) {
         let ts = Local::now().format("%H:%M:%S");
+        let formatted = format!("[{ts}] {msg}");
+        persist_log_line(self.app_log_dir.as_deref(), &formatted);
         let mut g = self.logs.lock().expect("logs mutex");
         if g.len() >= 400 {
             g.pop_front();
         }
-        g.push_back(format!("[{ts}] {msg}"));
+        g.push_back(formatted);
     }
 
     pub fn start(&self) {
@@ -1886,5 +2037,120 @@ impl WatchdogController {
     pub fn tile_windows_now(&self) -> usize {
         let mut eng = self.engine.lock().expect("engine mutex");
         eng.tile_windows_now()
+    }
+
+    pub fn focus_account_window(&self, account_id: &str) -> Result<(), String> {
+        let eng = self.engine.lock().expect("engine mutex");
+        let Some(slot) = eng.slots.iter().find(|s| s.profile.account_id == account_id) else {
+            return Err("Account not found".to_string());
+        };
+        let Some(pid) = slot.pid else {
+            return Err("Account has no running Roblox PID".to_string());
+        };
+        if eng.hooks.focus_pid(pid) {
+            Ok(())
+        } else {
+            Err(format!("No visible Roblox window found for PID {pid}"))
+        }
+    }
+
+    pub fn verify_all_cookies(&self) -> Vec<CookieCheckItem> {
+        let mut profiles = self.store.load();
+        let mut results = Vec::with_capacity(profiles.len());
+        let mut any_profile_changed = false;
+
+        for prof in &mut profiles {
+            let label = prof.label();
+            let account_id = prof.account_id.clone();
+            let cookie = match self.store.decrypt_cookie(prof) {
+                Ok(c) => c,
+                Err(e) => {
+                    results.push(CookieCheckItem {
+                        account_id,
+                        label,
+                        valid: false,
+                        is_auth_error: true,
+                        detail: e,
+                    });
+                    continue;
+                }
+            };
+
+            match self.auth.fetch_authenticated_user(&cookie) {
+                Ok(user) => {
+                    let uid = user.id.to_string();
+                    if prof.user_id != uid
+                        || prof.username != user.name
+                        || prof.display_name != user.display_name
+                    {
+                        prof.user_id = uid;
+                        prof.username = user.name.clone();
+                        prof.display_name = user.display_name.clone();
+                        any_profile_changed = true;
+                    }
+                    results.push(CookieCheckItem {
+                        account_id,
+                        label: prof.label(),
+                        valid: true,
+                        is_auth_error: false,
+                        detail: format!("Valid (@{})", user.name),
+                    });
+                }
+                Err(RobloxApiError::Auth(msg)) => {
+                    results.push(CookieCheckItem {
+                        account_id,
+                        label,
+                        valid: false,
+                        is_auth_error: true,
+                        detail: msg,
+                    });
+                }
+                Err(RobloxApiError::RateLimited(msg) | RobloxApiError::Transient(msg)) => {
+                    results.push(CookieCheckItem {
+                        account_id,
+                        label,
+                        valid: false,
+                        is_auth_error: false,
+                        detail: msg,
+                    });
+                }
+            }
+        }
+
+        if any_profile_changed {
+            let _ = self.store.save(&profiles);
+        }
+
+        {
+            let mut eng = self.engine.lock().expect("engine mutex");
+            if any_profile_changed {
+                eng.set_accounts(profiles);
+            }
+            for item in &results {
+                if let Some(slot) = eng
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.profile.account_id == item.account_id)
+                {
+                    if item.valid {
+                        slot.auth_failed = false;
+                    } else if item.is_auth_error {
+                        slot.auth_failed = true;
+                        slot.status = "AUTH_ERROR".to_string();
+                        slot.last_event = format!("Cookie invalid: {}", item.detail);
+                    }
+                }
+            }
+            let snap = eng.build_snapshot(!eng.is_running());
+            *self.latest_snapshot.lock().expect("snap mutex") = snap;
+        }
+
+        let valid_count = results.iter().filter(|r| r.valid).count();
+        let invalid_count = results.iter().filter(|r| r.is_auth_error).count();
+        self.append_log(&format!(
+            "Batch cookie check: {valid_count}/{} valid, {invalid_count} expired.",
+            results.len()
+        ));
+        results
     }
 }

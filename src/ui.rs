@@ -15,8 +15,11 @@ use crate::config::{
 };
 use crate::i18n::{status_label, tr};
 use crate::roblox_api::{GameInfo, QuickLoginSession, RobloxAuthClient, QUICK_LOGIN_CONFIRM_URL};
-use crate::watchdog::{AccountSnapshot, MultiWatchdogSnapshot, WatchdogController};
-use crate::win32::{is_admin, list_monitors, relaunch_as_admin, MonitorInfo, MultiInstanceGuard};
+use crate::watchdog::{AccountSnapshot, CookieCheckItem, MultiWatchdogSnapshot, WatchdogController};
+use crate::win32::{
+    apply_roblox_client_settings, is_admin, list_monitors, relaunch_as_admin,
+    snap_zone_normalized_rects, MonitorInfo, MultiInstanceGuard,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
@@ -59,6 +62,7 @@ enum BgEvent {
     },
     QuickLoginExchanged(Result<(AccountProfile, MultiWatchdogSnapshot), String>),
     CookieSaved(Result<(String, MultiWatchdogSnapshot), String>),
+    CookiesVerified(Vec<CookieCheckItem>, MultiWatchdogSnapshot),
     GameLookupResult(bool, Result<GameInfo, String>), // bool: true=wizard, false=settings preset
 }
 
@@ -194,6 +198,9 @@ pub struct RainbloxApp {
     cfg_tp_grace: String,
     cfg_cooldown: String,
     cfg_stagger: String,
+    cfg_freeze_grace: String,
+    log_filter_account: String,
+    batch_cookie_checking: bool,
 
     // Modals
     acc_modal: AccountModalState,
@@ -227,6 +234,9 @@ impl RainbloxApp {
         let cfg_tp_grace = cfg.teleport_grace_sec.to_string();
         let cfg_cooldown = cfg.relaunch_cooldown_sec.to_string();
         let cfg_stagger = cfg.launch_stagger_sec.to_string();
+        let cfg_freeze_grace = cfg.freeze_grace_sec.to_string();
+        let dev_open_appearance =
+            std::env::var("RAINBLOX_DEV_OPEN_TAB").ok().as_deref() == Some("appearance");
 
         Self {
             ctrl,
@@ -246,8 +256,12 @@ impl RainbloxApp {
             selected_ids: HashSet::new(),
             target_override: String::new(),
             last_idle_poll: Instant::now(),
-            drawer_open: false,
-            drawer_tab: SettingsTab::GamesAndRejoin,
+            drawer_open: dev_open_appearance,
+            drawer_tab: if dev_open_appearance {
+                SettingsTab::Appearance
+            } else {
+                SettingsTab::GamesAndRejoin
+            },
             new_preset_input: String::new(),
             new_preset_ps: String::new(),
             new_preset_info: None,
@@ -255,6 +269,9 @@ impl RainbloxApp {
             cfg_tp_grace,
             cfg_cooldown,
             cfg_stagger,
+            cfg_freeze_grace,
+            log_filter_account: String::new(),
+            batch_cookie_checking: false,
             acc_modal: AccountModalState::default(),
             confirm_unlock_multi: false,
             confirm_delete_id: None,
@@ -561,6 +578,19 @@ impl RainbloxApp {
                         Err(e) => self.push_toast(e, true),
                     }
                 }
+                BgEvent::CookiesVerified(items, snap) => {
+                    self.batch_cookie_checking = false;
+                    self.snapshot = snap;
+                    let total = items.len();
+                    let valid = items.iter().filter(|i| i.valid).count();
+                    let auth_bad = items.iter().filter(|i| i.is_auth_error).count();
+                    let msg = if crate::i18n::is_en(&self.cfg.language) {
+                        format!("Cookies verified: {valid}/{total} valid ({auth_bad} expired)")
+                    } else {
+                        format!("ตรวจ Cookie แล้ว: ใช้ได้ {valid}/{total} บัญชี (หมดอายุ {auth_bad})")
+                    };
+                    self.push_toast(msg, auth_bad > 0);
+                }
             }
         }
     }
@@ -711,6 +741,25 @@ impl eframe::App for RainbloxApp {
                             });
                         }
 
+                        if ui
+                            .add_enabled(
+                                !self.batch_cookie_checking,
+                                egui::Button::new(strings.verify_cookies).rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            self.batch_cookie_checking = true;
+                            let ctrl = Arc::clone(&self.ctrl);
+                            let tx = self.tx.clone();
+                            let c = ctx.clone();
+                            thread::spawn(move || {
+                                let items = ctrl.verify_all_cookies();
+                                let snap = ctrl.snapshot();
+                                let _ = tx.send(BgEvent::CookiesVerified(items, snap));
+                                c.request_repaint();
+                            });
+                        }
+
                         // Auto-Rejoin toggle pill
                         let rejoin_on = self.snapshot.running;
                         let r_fill = if rejoin_on { accent } else { Color32::from_rgb(24, 29, 40) };
@@ -837,8 +886,8 @@ impl eframe::App for RainbloxApp {
         // Side Settings Panel
         if self.drawer_open {
             egui::SidePanel::right("settings_drawer")
-                .default_width(390.0)
-                .min_width(340.0)
+                .default_width(450.0)
+                .min_width(370.0)
                 .frame(egui::Frame::none().fill(Color32::from_rgb(18, 20, 27)).inner_margin(Margin::same(14.0)))
                 .show(ctx, |ui| {
                     self.render_settings_drawer(ui, ctx, accent);
@@ -1062,6 +1111,7 @@ impl eframe::App for RainbloxApp {
                 let mut pending_move: Option<(String, bool)> = None;
                 let mut pending_launch: Option<String> = None;
                 let mut pending_kill: Option<String> = None;
+                let mut pending_focus: Option<String> = None;
                 let mut pending_edit: Option<(String, AccountModalTab)> = None;
                 let mut pending_delete: Option<(String, String)> = None;
                 let mut pending_game_switch: Option<(String, String)> = None;
@@ -1125,6 +1175,7 @@ impl eframe::App for RainbloxApp {
                                                 &mut pending_move,
                                                 &mut pending_launch,
                                                 &mut pending_kill,
+                                                &mut pending_focus,
                                                 &mut pending_edit,
                                                 &mut pending_delete,
                                                 &mut pending_game_switch,
@@ -1198,6 +1249,7 @@ impl eframe::App for RainbloxApp {
                                                 &mut pending_move,
                                                 &mut pending_launch,
                                                 &mut pending_kill,
+                                                &mut pending_focus,
                                                 &mut pending_edit,
                                                 &mut pending_delete,
                                                 &mut pending_game_switch,
@@ -1267,6 +1319,11 @@ impl eframe::App for RainbloxApp {
                         c.request_repaint();
                     });
                 }
+                if let Some(id) = pending_focus {
+                    if let Err(e) = self.ctrl.focus_account_window(&id) {
+                        self.push_toast(e, true);
+                    }
+                }
                 if let Some((id, tab)) = pending_edit {
                     self.open_add_modal(ctx, tab, Some(id));
                 }
@@ -1318,6 +1375,7 @@ impl RainbloxApp {
         pending_move: &mut Option<(String, bool)>,
         pending_launch: &mut Option<String>,
         pending_kill: &mut Option<String>,
+        pending_focus: &mut Option<String>,
         pending_edit: &mut Option<(String, AccountModalTab)>,
         pending_delete: &mut Option<(String, String)>,
         pending_game_switch: &mut Option<(String, String)>,
@@ -1432,6 +1490,14 @@ impl RainbloxApp {
                             };
                             badge(ui, &per_lbl, Color32::from_rgb(28, 33, 45), Color32::from_rgb(203, 213, 225));
                         }
+                        if let Some(slot) = acc.window_slot {
+                            badge(
+                                ui,
+                                &format!("Zone #{slot}"),
+                                tint_dark(Color32::from_rgb(17, 21, 32), accent, 0.22),
+                                accent,
+                            );
+                        }
                     });
                 }
 
@@ -1508,6 +1574,19 @@ impl RainbloxApp {
                             .clicked()
                             {
                                 *pending_kill = Some(acc.account_id.clone());
+                            }
+                            if icon_text_btn(
+                                ui,
+                                "focus",
+                                strings.btn_focus,
+                                Color32::from_rgb(26, 33, 48),
+                                Color32::from_rgb(219, 234, 254),
+                                Stroke::new(1.0_f32, Color32::from_rgb(59, 82, 128)),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                *pending_focus = Some(acc.account_id.clone());
                             }
                         } else if acc.status == "AUTH_ERROR" {
                             if ui.small_button(strings.refresh_ql).clicked() {
@@ -1637,6 +1716,9 @@ impl RainbloxApp {
                         ui.label("Stagger Delay (s)");
                         ui.text_edit_singleline(&mut self.cfg_stagger);
                         ui.end_row();
+                        ui.label("Freeze Grace (s, 0=off)");
+                        ui.text_edit_singleline(&mut self.cfg_freeze_grace);
+                        ui.end_row();
                     });
 
                     ui.checkbox(&mut self.cfg_draft.require_internet, "Require Internet Check");
@@ -1658,6 +1740,9 @@ impl RainbloxApp {
                             }
                             if let Ok(v) = self.cfg_stagger.trim().parse::<u64>() {
                                 self.cfg_draft.launch_stagger_sec = v;
+                            }
+                            if let Ok(v) = self.cfg_freeze_grace.trim().parse::<u64>() {
+                                self.cfg_draft.freeze_grace_sec = v.min(600);
                             }
                             self.persist_config(ctx, self.cfg_draft.clone());
                             self.push_toast("Saved Watchdog settings", false);
@@ -1729,23 +1814,64 @@ impl RainbloxApp {
                     });
 
                     ui.separator();
-                    ui.label(RichText::new("Roblox Window Layout").strong());
+                    let snap_title = if crate::i18n::is_en(&self.cfg.language) {
+                        "Roblox Window Snap Layouts"
+                    } else {
+                        "รูปแบบจัดเรียงหน้าต่าง (Snap Layouts)"
+                    };
+                    ui.label(RichText::new(snap_title).strong());
                     let mon_lbl = self
                         .monitors
                         .get(self.cfg_draft.window_monitor)
                         .map(|m| m.label.clone())
                         .unwrap_or_else(|| "Primary".to_string());
-                    egui::ComboBox::from_id_salt("cfg_monitor_combo")
-                        .selected_text(mon_lbl)
-                        .show_ui(ui, |ui| {
-                            for m in &self.monitors {
-                                ui.selectable_value(&mut self.cfg_draft.window_monitor, m.index, &m.label);
-                            }
-                        });
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.cfg_draft.window_layout_mode, "grid".to_string(), "Auto Grid");
-                        ui.selectable_value(&mut self.cfg_draft.window_layout_mode, "custom_size".to_string(), "Custom Size");
+                        ui.label("Monitor:");
+                        egui::ComboBox::from_id_salt("cfg_monitor_combo")
+                            .selected_text(mon_lbl)
+                            .show_ui(ui, |ui| {
+                                for m in &self.monitors {
+                                    ui.selectable_value(&mut self.cfg_draft.window_monitor, m.index, &m.label);
+                                }
+                            });
+                        ui.label("Gap:");
+                        ui.add(egui::DragValue::new(&mut self.cfg_draft.window_gap_px).range(0..=48).suffix(" px"));
                     });
+
+                    // Visual Windows 11-style Snap Layout Tray
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(24, 27, 34))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 54, 70)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(8.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
+                                let layouts = [
+                                    ("split_50_50", "50 / 50"),
+                                    ("split_65_35", "65 / 35"),
+                                    ("left_main_2_right", "1 + 2"),
+                                    ("grid_2x2", "2 x 2"),
+                                    ("cols_3", "3 Cols"),
+                                    ("grid", "Auto"),
+                                ];
+                                for (mode_id, mode_lbl) in layouts {
+                                    let selected = self.cfg_draft.window_layout_mode == mode_id;
+                                    if paint_snap_card(ui, mode_id, mode_lbl, selected, accent).clicked() {
+                                        self.cfg_draft.window_layout_mode = mode_id.to_string();
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.cfg_draft.window_layout_mode,
+                                    "custom_size".to_string(),
+                                    "Custom Fixed Size (W x H)",
+                                );
+                            });
+                        });
+
                     if self.cfg_draft.window_layout_mode == "custom_size" {
                         ui.horizontal(|ui| {
                             ui.label("W:");
@@ -1753,7 +1879,61 @@ impl RainbloxApp {
                             ui.label("H:");
                             ui.add(egui::DragValue::new(&mut self.cfg_draft.window_height).range(240..=2160));
                         });
+                    } else {
+                        // Live 16:9 Monitor Preview showing account slots inside each snap zone
+                        paint_snap_monitor_preview(
+                            ui,
+                            &self.cfg_draft.window_layout_mode,
+                            self.cfg_draft.window_gap_px,
+                            &self.snapshot.accounts,
+                            accent,
+                        );
                     }
+
+                    // Per-Account Zone Assignment (#1..#6 or Auto)
+                    if !self.snapshot.accounts.is_empty() {
+                        ui.add_space(4.0);
+                        let zone_hdr = if crate::i18n::is_en(&self.cfg.language) {
+                            "Zone Assignment per Account"
+                        } else {
+                            "เลือกตำแหน่งจอให้แต่ละไอดี"
+                        };
+                        ui.label(RichText::new(zone_hdr).size(12.0).strong().color(Color32::from_rgb(203, 213, 225)));
+                        let mut changed_slot: Option<(String, Option<usize>)> = None;
+                        for acc in &self.snapshot.accounts {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&acc.label).size(12.0).color(Color32::from_rgb(226, 232, 240)));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let mut cur_slot = acc.window_slot;
+                                    let lbl = cur_slot
+                                        .map(|s| format!("Zone #{s}"))
+                                        .unwrap_or_else(|| "Auto".to_string());
+                                    egui::ComboBox::from_id_salt(("zone_pick", &acc.account_id))
+                                        .selected_text(lbl)
+                                        .width(96.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut cur_slot, None, "Auto");
+                                            for z in 1..=6usize {
+                                                ui.selectable_value(&mut cur_slot, Some(z), format!("Zone #{z}"));
+                                            }
+                                        });
+                                    if cur_slot != acc.window_slot {
+                                        changed_slot = Some((acc.account_id.clone(), cur_slot));
+                                    }
+                                });
+                            });
+                        }
+                        if let Some((aid, new_slot)) = changed_slot {
+                            let mut list = self.store.load();
+                            if let Some(a) = list.iter_mut().find(|a| a.account_id == aid) {
+                                a.window_slot = new_slot;
+                            }
+                            let _ = self.store.save(&list);
+                            self.snapshot = self.ctrl.reload_accounts_from_store();
+                        }
+                    }
+
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button(strings.tile_now).clicked() {
                             self.persist_config(ctx, self.cfg_draft.clone());
@@ -1771,6 +1951,56 @@ impl RainbloxApp {
                             self.push_toast("Saved appearance & layout", false);
                         }
                     });
+
+                    ui.separator();
+                    let perf_title = if crate::i18n::is_en(&self.cfg.language) {
+                        "Roblox Performance & Graphics (ClientAppSettings)"
+                    } else {
+                        "ปรับความลื่น Roblox (ล็อก FPS / ภาพต่ำสุด)"
+                    };
+                    ui.label(RichText::new(perf_title).strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("FPS Cap:");
+                        for (val, lbl) in [(30u32, "30"), (60, "60"), (120, "120"), (0, "Unlimited")] {
+                            if ui.selectable_label(self.cfg_draft.fps_cap == val, lbl).clicked() {
+                                self.cfg_draft.fps_cap = val;
+                            }
+                        }
+                    });
+                    ui.checkbox(
+                        &mut self.cfg_draft.low_graphics_mode,
+                        if crate::i18n::is_en(&self.cfg.language) {
+                            "Low-Graphics Mode (disable shadows, post-fx & high textures)"
+                        } else {
+                            "โหมดภาพต่ำสุดเพื่อลดแลค (ปิดเงา / ลดเท็กซ์เจอร์)"
+                        },
+                    );
+                    let apply_lbl = if crate::i18n::is_en(&self.cfg.language) {
+                        "Save & Apply FFlags to Roblox"
+                    } else {
+                        "บันทึกและเขียนค่าใส่ Roblox"
+                    };
+                    if ui.button(apply_lbl).clicked() {
+                        let fps = self.cfg_draft.fps_cap;
+                        let low = self.cfg_draft.low_graphics_mode;
+                        self.persist_config(ctx, self.cfg_draft.clone());
+                        let tx = self.tx.clone();
+                        let c = ctx.clone();
+                        thread::spawn(move || {
+                            match apply_roblox_client_settings(fps, low, None) {
+                                Ok(path) => {
+                                    let _ = tx.send(BgEvent::Toast(
+                                        format!("Updated {}", path.display()),
+                                        false,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BgEvent::Toast(e, true));
+                                }
+                            }
+                            c.request_repaint();
+                        });
+                    }
 
                     ui.separator();
                     ui.label(RichText::new("Setup & Backup (Excludes Cookies)").strong());
@@ -1842,13 +2072,63 @@ impl RainbloxApp {
                     });
                 }
                 SettingsTab::Logs => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let filter_lbl = if self.log_filter_account.is_empty() {
+                            if crate::i18n::is_en(&self.cfg.language) {
+                                "All Accounts".to_string()
+                            } else {
+                                "ทุกบัญชี".to_string()
+                            }
+                        } else {
+                            self.log_filter_account.clone()
+                        };
+                        egui::ComboBox::from_id_salt("logs_acc_filter")
+                            .selected_text(filter_lbl)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                let all_txt = if crate::i18n::is_en(&self.cfg.language) {
+                                    "All Accounts"
+                                } else {
+                                    "ทุกบัญชี"
+                                };
+                                ui.selectable_value(&mut self.log_filter_account, String::new(), all_txt);
+                                for acc in &self.snapshot.accounts {
+                                    ui.selectable_value(
+                                        &mut self.log_filter_account,
+                                        acc.label.clone(),
+                                        &acc.label,
+                                    );
+                                }
+                            });
                         if ui.button(strings.clear_logs).clicked() {
                             self.ctrl.clear_logs();
                         }
                     });
-                    let logs_text = self.ctrl.logs().join("\n");
-                    egui::ScrollArea::vertical().id_salt("logs_term").max_height(460.0).show(ui, |ui| {
+                    let filtered_lines: Vec<String> = self
+                        .ctrl
+                        .logs()
+                        .into_iter()
+                        .filter(|line| {
+                            if self.log_filter_account.is_empty() {
+                                true
+                            } else {
+                                line.contains(&format!("[{}]", self.log_filter_account))
+                            }
+                        })
+                        .collect();
+                    let logs_text = filtered_lines.join("\n");
+                    ui.horizontal(|ui| {
+                        if ui.button(strings.copy_logs).clicked() {
+                            ctx.copy_text(logs_text.clone());
+                            self.push_toast("Copied logs to clipboard", false);
+                        }
+                        if ui.button(strings.open_log_folder).clicked() {
+                            if let Some(dir) = self.ctrl.log_dir_path() {
+                                let _ = Command::new("explorer").arg(dir).spawn();
+                            }
+                        }
+                    });
+                    egui::ScrollArea::vertical().id_salt("logs_term").max_height(430.0).show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut logs_text.as_str())
                                 .font(egui::TextStyle::Monospace)
@@ -2501,7 +2781,157 @@ fn paint_vec_icon(p: &egui::Painter, rect: egui::Rect, kind: &str, color: Color3
                 }
             }
         }
+        "focus" => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, Vec2::splat(8.0)),
+                Rounding::same(1.5),
+                Stroke::new(1.3_f32, color),
+            );
+            p.circle_filled(c, 1.8, color);
+        }
         _ => {}
+    }
+}
+
+fn paint_snap_card(
+    ui: &mut egui::Ui,
+    mode_id: &str,
+    label: &str,
+    selected: bool,
+    accent: Color32,
+) -> egui::Response {
+    let desired = Vec2::new(58.0, 48.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if selected {
+            tint_dark(Color32::from_rgb(20, 24, 34), accent, 0.18)
+        } else if resp.hovered() {
+            Color32::from_rgb(36, 42, 56)
+        } else {
+            Color32::from_rgb(28, 33, 44)
+        };
+        let border = if selected {
+            Stroke::new(1.5_f32, accent)
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgb(56, 65, 84))
+        };
+        p.rect(rect, Rounding::same(6.0), bg, border);
+
+        let inner = egui::Rect::from_min_max(
+            rect.min + Vec2::new(6.0, 5.0),
+            rect.max - Vec2::new(6.0, 16.0),
+        );
+        let zones = snap_zone_normalized_rects(mode_id, 4);
+        let cell_fill = if selected {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 145)
+        } else {
+            Color32::from_rgb(86, 95, 114)
+        };
+        let cell_stroke = Stroke::new(
+            1.0_f32,
+            if selected { accent } else { Color32::from_rgb(138, 148, 168) },
+        );
+        for (zx, zy, zw, zh) in zones {
+            let gap = 1.5_f32;
+            let zr = egui::Rect::from_min_max(
+                egui::pos2(inner.left() + zx * inner.width() + gap, inner.top() + zy * inner.height() + gap),
+                egui::pos2(inner.left() + (zx + zw) * inner.width() - gap, inner.top() + (zy + zh) * inner.height() - gap),
+            );
+            p.rect(zr, Rounding::same(2.0), cell_fill, cell_stroke);
+        }
+        p.text(
+            egui::pos2(rect.center().x, rect.bottom() - 8.5),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::new(10.0, FontFamily::Proportional),
+            if selected { Color32::WHITE } else { Color32::from_rgb(185, 195, 212) },
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_snap_monitor_preview(
+    ui: &mut egui::Ui,
+    mode_id: &str,
+    gap_px: i32,
+    accounts: &[AccountSnapshot],
+    accent: Color32,
+) {
+    let w = ui.available_width().clamp(260.0, 390.0);
+    let h = (w * 0.44).clamp(110.0, 155.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    p.rect(
+        rect,
+        Rounding::same(8.0),
+        Color32::from_rgb(12, 15, 22),
+        Stroke::new(1.0_f32, Color32::from_rgb(44, 52, 70)),
+    );
+    let inner = rect.shrink(6.0);
+
+    // Map 0-based zone index -> account label (explicit zone first, then Auto accounts)
+    let mut zone_labels: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut used = HashSet::new();
+    let mut ordered_accs: Vec<&AccountSnapshot> = accounts.iter().filter(|a| a.enabled).collect();
+    if ordered_accs.is_empty() {
+        ordered_accs = accounts.iter().collect();
+    }
+    for acc in &ordered_accs {
+        if let Some(s) = acc.window_slot {
+            let z = s.saturating_sub(1);
+            used.insert(z);
+            zone_labels.entry(z).or_insert_with(|| acc.label.clone());
+        }
+    }
+    let mut next_auto = 0usize;
+    for acc in &ordered_accs {
+        if acc.window_slot.is_none() {
+            while used.contains(&next_auto) {
+                next_auto += 1;
+            }
+            used.insert(next_auto);
+            zone_labels.insert(next_auto, acc.label.clone());
+            next_auto += 1;
+        }
+    }
+
+    let zones = snap_zone_normalized_rects(mode_id, ordered_accs.len().max(2));
+    let vgap = (gap_px as f32 * 0.25).clamp(1.5, 6.0);
+    for (idx, (zx, zy, zw, zh)) in zones.into_iter().enumerate() {
+        let zr = egui::Rect::from_min_max(
+            egui::pos2(inner.left() + zx * inner.width() + vgap, inner.top() + zy * inner.height() + vgap),
+            egui::pos2(inner.left() + (zx + zw) * inner.width() - vgap, inner.top() + (zy + zh) * inner.height() - vgap),
+        );
+        let assigned = zone_labels.get(&idx);
+        let fill = if assigned.is_some() {
+            tint_dark(Color32::from_rgb(16, 22, 34), accent, 0.20)
+        } else {
+            Color32::from_rgb(20, 24, 34)
+        };
+        let stroke = Stroke::new(
+            1.0_f32,
+            if assigned.is_some() {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)
+            } else {
+                Color32::from_rgb(46, 54, 72)
+            },
+        );
+        p.rect(zr, Rounding::same(4.0), fill, stroke);
+        let title = match assigned {
+            Some(lbl) => format!("#{} {}", idx + 1, lbl),
+            None => format!("#{}", idx + 1),
+        };
+        p.with_clip_rect(zr.shrink(2.0)).text(
+            zr.center(),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::new(10.5, FontFamily::Proportional),
+            if assigned.is_some() { Color32::WHITE } else { Color32::from_rgb(120, 132, 152) },
+        );
     }
 }
 
@@ -2746,6 +3176,7 @@ fn categorize(status: &str, pid: Option<u32>) -> &'static str {
         "DISCONNECTED",
         "HOME_APP",
         "NOT_RUNNING",
+        "FROZEN",
         "NEED_ADMIN",
         "AUTH_ERROR",
         "OUTDATED_CLIENT",
@@ -2774,8 +3205,8 @@ fn status_colors(status: &str, accent: Color32) -> (Color32, Color32) {
         "JOINING" | "LAUNCHING" | "TELEPORTING" | "QUEUED" => {
             (Color32::from_rgb(56, 42, 16), Color32::from_rgb(251, 191, 36))
         }
-        "DISCONNECTED" | "NOT_RUNNING" | "AUTH_ERROR" | "NEED_ADMIN" | "TRAY_ONLY" | "HOME_APP"
-        | "OUTDATED_CLIENT" | "ACCOUNT_RESTRICTED" => {
+        "DISCONNECTED" | "NOT_RUNNING" | "FROZEN" | "AUTH_ERROR" | "NEED_ADMIN" | "TRAY_ONLY"
+        | "HOME_APP" | "OUTDATED_CLIENT" | "ACCOUNT_RESTRICTED" => {
             (Color32::from_rgb(65, 22, 24), Color32::from_rgb(248, 113, 113))
         }
         "OFFLINE" | "COOLDOWN" | "RATE_LIMITED" => {

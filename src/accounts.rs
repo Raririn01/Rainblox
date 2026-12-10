@@ -74,6 +74,8 @@ pub struct AccountProfile {
     pub max_retries: u32,
     pub periodic_restart_min: u32,
     pub group_tag: String,
+    #[serde(default)]
+    pub window_slot: Option<usize>,
 }
 
 impl Default for AccountProfile {
@@ -99,6 +101,7 @@ impl Default for AccountProfile {
             max_retries: 0,
             periodic_restart_min: 0,
             group_tag: String::new(),
+            window_slot: None,
         }
     }
 }
@@ -146,6 +149,7 @@ impl AccountProfile {
         };
         self.job_id = self.job_id.trim().to_string();
         self.group_tag = self.group_tag.trim().to_string();
+        self.window_slot = self.window_slot.filter(|s| (1..=16).contains(s));
     }
 }
 

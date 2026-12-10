@@ -30,8 +30,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, MoveWindow, SetWindowTextW, ShowWindow, SystemParametersInfoW, SPI_GETWORKAREA,
+    BringWindowToTop, EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, MoveWindow,
+    SetForegroundWindow, SetWindowTextW, ShowWindow, SystemParametersInfoW, SPI_GETWORKAREA,
     SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT,
 };
 
@@ -129,6 +130,96 @@ pub fn unprotect_secret(token: &str) -> Result<String, String> {
         }
     }
     Ok(plain)
+}
+
+pub struct AppSingleInstanceGuard {
+    handle: isize,
+}
+
+impl AppSingleInstanceGuard {
+    pub fn acquire() -> Result<Self, ()> {
+        Self::acquire_named("Local\\RainbloxApp_SingleInstance_v1")
+    }
+
+    pub fn acquire_named(mutex_name: &str) -> Result<Self, ()> {
+        let wname = to_wide_null(mutex_name);
+        let h: HANDLE = unsafe { CreateMutexW(null(), 0, wname.as_ptr()) };
+        if h.is_null() {
+            return Ok(Self { handle: 0 });
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err(());
+        }
+        Ok(Self { handle: h as isize })
+    }
+}
+
+impl Drop for AppSingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                let _ = CloseHandle(self.handle as HANDLE);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+unsafe extern "system" fn enum_rainblox_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut title_buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+    if len <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+    if !title.to_ascii_lowercase().starts_with("rainblox") {
+        return 1;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetWindowRect(hwnd, &mut rect) != 0 {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w >= 200 && h >= 200 {
+            let out = &mut *(lparam as *mut isize);
+            *out = hwnd as isize;
+            return 0;
+        }
+    }
+    1
+}
+
+pub fn bring_existing_rainblox_to_front() -> bool {
+    let mut found: isize = 0;
+    let ptr = &mut found as *mut isize as LPARAM;
+    unsafe {
+        let _ = EnumWindows(Some(enum_rainblox_window_cb), ptr);
+    }
+    if found == 0 {
+        return false;
+    }
+    let hwnd = found as HWND;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
 }
 
 struct GuardState {
@@ -731,13 +822,267 @@ pub fn get_visible_roblox_window_pids(candidate_pids: &[u32]) -> Vec<u32> {
     out
 }
 
+pub fn is_roblox_pid_hung(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut ctx = EnumVisibleCtx {
+        target: [pid].into_iter().collect(),
+        visible: HashSet::new(),
+        best_by_pid: HashMap::new(),
+    };
+    let ptr = &mut ctx as *mut EnumVisibleCtx as LPARAM;
+    unsafe {
+        let _ = EnumWindows(Some(enum_window_cb), ptr);
+    }
+    if let Some((_, hwnd_raw)) = ctx.best_by_pid.get(&pid) {
+        return unsafe { IsHungAppWindow(*hwnd_raw as HWND) != 0 };
+    }
+    false
+}
+
+pub fn focus_roblox_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut ctx = EnumVisibleCtx {
+        target: [pid].into_iter().collect(),
+        visible: HashSet::new(),
+        best_by_pid: HashMap::new(),
+    };
+    let ptr = &mut ctx as *mut EnumVisibleCtx as LPARAM;
+    unsafe {
+        let _ = EnumWindows(Some(enum_window_cb), ptr);
+    }
+    let Some((_, hwnd_raw)) = ctx.best_by_pid.get(&pid) else {
+        return false;
+    };
+    let hwnd = *hwnd_raw as HWND;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+const LOW_GRAPHICS_MANAGED_KEYS: &[&str] = &[
+    "DFIntTextureQualityOverride",
+    "DFFlagTextureQualityOverrideEnabled",
+    "FIntRenderShadowIntensity",
+    "FFlagGlobalIlluminationV2",
+    "FFlagDisablePostFx",
+    "DFIntDebugFRMQualityLevelOverride",
+];
+
+pub fn apply_roblox_client_settings(
+    fps_cap: u32,
+    low_graphics: bool,
+    player_exe_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let exe = player_exe_override
+        .map(PathBuf::from)
+        .or_else(find_roblox_player_exe)
+        .ok_or_else(|| "RobloxPlayerBeta.exe version directory not found".to_string())?;
+    let version_dir = exe
+        .parent()
+        .ok_or_else(|| format!("Invalid Roblox exe path: {}", exe.display()))?;
+    let settings_dir = version_dir.join("ClientSettings");
+    fs::create_dir_all(&settings_dir)
+        .map_err(|e| format!("Failed creating ClientSettings dir: {e}"))?;
+    let settings_path = settings_dir.join("ClientAppSettings.json");
+
+    let mut map: serde_json::Map<String, serde_json::Value> = if settings_path.is_file() {
+        match fs::read_to_string(&settings_path) {
+            Ok(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+                .unwrap_or_default(),
+            Err(_) => serde_json::Map::new(),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    if fps_cap > 0 {
+        map.insert(
+            "DFIntTaskSchedulerTargetFps".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(fps_cap.clamp(10, 240))),
+        );
+    } else {
+        map.remove("DFIntTaskSchedulerTargetFps");
+    }
+
+    if low_graphics {
+        map.insert(
+            "DFIntTextureQualityOverride".to_string(),
+            serde_json::Value::Number(0.into()),
+        );
+        map.insert(
+            "DFFlagTextureQualityOverrideEnabled".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        map.insert(
+            "FIntRenderShadowIntensity".to_string(),
+            serde_json::Value::Number(0.into()),
+        );
+        map.insert(
+            "FFlagGlobalIlluminationV2".to_string(),
+            serde_json::Value::Bool(false),
+        );
+        map.insert(
+            "FFlagDisablePostFx".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        map.insert(
+            "DFIntDebugFRMQualityLevelOverride".to_string(),
+            serde_json::Value::Number(1.into()),
+        );
+    } else {
+        for key in LOW_GRAPHICS_MANAGED_KEYS {
+            map.remove(*key);
+        }
+    }
+
+    let payload = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .map_err(|e| format!("Failed serializing ClientAppSettings.json: {e}"))?;
+    fs::write(&settings_path, format!("{payload}\n"))
+        .map_err(|e| format!("Failed writing {}: {e}", settings_path.display()))?;
+    Ok(settings_path)
+}
+
+pub fn snap_zone_normalized_rects(mode: &str, count: usize) -> Vec<(f32, f32, f32, f32)> {
+    match mode {
+        "split_50_50" => vec![(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)],
+        "split_65_35" => vec![(0.0, 0.0, 0.65, 1.0), (0.65, 0.0, 0.35, 1.0)],
+        "left_main_2_right" => vec![
+            (0.0, 0.0, 0.5, 1.0),
+            (0.5, 0.0, 0.5, 0.5),
+            (0.5, 0.5, 0.5, 0.5),
+        ],
+        "grid_2x2" => vec![
+            (0.0, 0.0, 0.5, 0.5),
+            (0.5, 0.0, 0.5, 0.5),
+            (0.0, 0.5, 0.5, 0.5),
+            (0.5, 0.5, 0.5, 0.5),
+        ],
+        "cols_3" => vec![
+            (0.0, 0.0, 1.0 / 3.0, 1.0),
+            (1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0),
+            (2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0),
+        ],
+        _ => {
+            let n = count.max(1);
+            let cols = (n as f64).sqrt().ceil() as usize;
+            let rows = ((n + cols - 1) / cols).max(1);
+            let cw = 1.0 / (cols as f32);
+            let ch = 1.0 / (rows as f32);
+            let mut out = Vec::with_capacity(cols * rows);
+            for r in 0..rows {
+                for c in 0..cols {
+                    out.push((c as f32 * cw, r as f32 * ch, cw, ch));
+                }
+            }
+            out
+        }
+    }
+}
+
+pub fn compute_snap_rects(
+    mode: &str,
+    work_x: i32,
+    work_y: i32,
+    work_w: i32,
+    work_h: i32,
+    slot_indices: &[usize],
+    custom_width: i32,
+    custom_height: i32,
+    gap_px: i32,
+) -> Vec<(i32, i32, i32, i32)> {
+    let work_w = work_w.max(320);
+    let work_h = work_h.max(240);
+    let gap = gap_px.clamp(0, 48);
+
+    if mode == "custom_size" {
+        let win_w = custom_width.max(320).min(work_w);
+        let win_h = custom_height.max(240).min(work_h);
+        let step_w = (win_w + gap).min(work_w).max(1);
+        let step_h = (win_h + gap).min(work_h).max(1);
+        let cols = ((work_w + gap) / step_w).max(1) as usize;
+        let rows = ((work_h + gap) / step_h).max(1) as usize;
+        let per_page = (cols * rows).max(1);
+        return slot_indices
+            .iter()
+            .map(|&slot| {
+                let slot_idx = slot % per_page;
+                let cascade = ((slot / per_page) as i32) * 28;
+                let row = (slot_idx / cols) as i32;
+                let col = (slot_idx % cols) as i32;
+                let x = (work_x + col * step_w + cascade).min(work_x + work_w - win_w);
+                let y = (work_y + row * step_h + cascade).min(work_y + work_h - win_h);
+                (x, y, win_w, win_h)
+            })
+            .collect();
+    }
+
+    let max_slot = slot_indices
+        .iter()
+        .copied()
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(1)
+        .max(slot_indices.len());
+    let zones = snap_zone_normalized_rects(mode, max_slot);
+    let zone_len = zones.len().max(1);
+    let half_gap = gap / 2;
+    let rem_gap = gap - half_gap;
+
+    slot_indices
+        .iter()
+        .map(|&slot| {
+            let zidx = slot % zone_len;
+            let cascade = ((slot / zone_len) as i32) * 24;
+            let (zx, zy, zw, zh) = zones[zidx];
+            let mut x1 = work_x + (zx * work_w as f32).round() as i32;
+            let mut y1 = work_y + (zy * work_h as f32).round() as i32;
+            let mut x2 = work_x + ((zx + zw) * work_w as f32).round() as i32;
+            let mut y2 = work_y + ((zy + zh) * work_h as f32).round() as i32;
+
+            if gap > 0 {
+                if zx > 0.001 {
+                    x1 += half_gap;
+                }
+                if zx + zw < 0.999 {
+                    x2 -= rem_gap;
+                }
+                if zy > 0.001 {
+                    y1 += half_gap;
+                }
+                if zy + zh < 0.999 {
+                    y2 -= rem_gap;
+                }
+            }
+
+            let w = (x2 - x1).max(200);
+            let h = (y2 - y1).max(150);
+            let fx = (x1 + cascade).min(work_x + work_w - w).max(work_x);
+            let fy = (y1 + cascade).min(work_y + work_h - h).max(work_y);
+            (fx, fy, w, h)
+        })
+        .collect()
+}
+
 pub fn arrange_roblox_windows(
     pids: &[u32],
     pid_titles: &HashMap<u32, String>,
+    pid_slots: &HashMap<u32, usize>,
     monitor_index: usize,
     mode: &str,
     custom_width: i32,
     custom_height: i32,
+    gap_px: i32,
 ) -> usize {
     if pids.is_empty() {
         return 0;
@@ -762,54 +1107,54 @@ pub fn arrange_roblox_windows(
         return 0;
     }
 
+    let mut used_slots = HashSet::new();
+    let mut resolved_slots = Vec::with_capacity(ordered.len());
+    let mut pending_auto = Vec::with_capacity(ordered.len());
+
+    for &(pid, _) in &ordered {
+        if let Some(&slot_one_based) = pid_slots.get(&pid) {
+            let slot0 = slot_one_based.saturating_sub(1);
+            used_slots.insert(slot0);
+            resolved_slots.push(Some(slot0));
+        } else {
+            resolved_slots.push(None);
+            pending_auto.push(resolved_slots.len() - 1);
+        }
+    }
+    let mut next_free = 0usize;
+    for pos in pending_auto {
+        while used_slots.contains(&next_free) {
+            next_free += 1;
+        }
+        used_slots.insert(next_free);
+        resolved_slots[pos] = Some(next_free);
+        next_free += 1;
+    }
+    let slot_indices: Vec<usize> = resolved_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| s.unwrap_or(i))
+        .collect();
+
     let mons = list_monitors();
     let mon = &mons[monitor_index.min(mons.len().saturating_sub(1))];
-    let work_x = mon.left;
-    let work_y = mon.top;
-    let work_w = mon.width.max(320);
-    let work_h = mon.height.max(240);
+    let rects = compute_snap_rects(
+        mode,
+        mon.left,
+        mon.top,
+        mon.width,
+        mon.height,
+        &slot_indices,
+        custom_width,
+        custom_height,
+        gap_px,
+    );
 
     let mut arranged = 0usize;
-    if mode == "custom_size" {
-        let win_w = custom_width.max(320).min(work_w);
-        let win_h = custom_height.max(240).min(work_h);
-        let cols = (work_w / win_w).max(1) as usize;
-        let rows = (work_h / win_h).max(1) as usize;
-        let per_page = (cols * rows).max(1);
-        for (idx, (pid, hwnd)) in ordered.into_iter().enumerate() {
-            let slot_idx = idx % per_page;
-            let cascade = ((idx / per_page) as i32) * 28;
-            let row = (slot_idx / cols) as i32;
-            let col = (slot_idx % cols) as i32;
-            let x = (work_x + col * win_w + cascade).min(work_x + work_w - win_w);
-            let y = (work_y + row * win_h + cascade).min(work_y + work_h - win_h);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = MoveWindow(hwnd, x, y, win_w, win_h, 1);
-                if let Some(title) = pid_titles.get(&pid) {
-                    let wt = to_wide_null(&format!("Roblox — {title}"));
-                    let _ = SetWindowTextW(hwnd, wt.as_ptr());
-                }
-            }
-            arranged += 1;
-        }
-        return arranged;
-    }
-
-    let n = ordered.len();
-    let cols = (n as f64).sqrt().ceil() as usize;
-    let rows = ((n + cols - 1) / cols).max(1);
-    let cell_w = work_w / (cols as i32);
-    let cell_h = work_h / (rows as i32);
-
-    for (idx, (pid, hwnd)) in ordered.into_iter().enumerate() {
-        let row = (idx / cols) as i32;
-        let col = (idx % cols) as i32;
-        let x = work_x + col * cell_w;
-        let y = work_y + row * cell_h;
+    for ((pid, hwnd), (x, y, w, h)) in ordered.into_iter().zip(rects.into_iter()) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = MoveWindow(hwnd, x, y, cell_w, cell_h, 1);
+            let _ = MoveWindow(hwnd, x, y, w, h, 1);
             if let Some(title) = pid_titles.get(&pid) {
                 let wt = to_wide_null(&format!("Roblox — {title}"));
                 let _ = SetWindowTextW(hwnd, wt.as_ptr());

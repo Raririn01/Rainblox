@@ -93,6 +93,15 @@ fn default_win_w() -> i32 {
 fn default_win_h() -> i32 {
     600
 }
+fn default_freeze_grace() -> u64 {
+    20
+}
+fn default_fps_cap() -> u32 {
+    60
+}
+fn default_window_gap() -> i32 {
+    0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -118,6 +127,8 @@ pub struct AppConfig {
     pub load_timeout_sec: u64,
     #[serde(default = "default_cooldown")]
     pub relaunch_cooldown_sec: u64,
+    #[serde(default = "default_freeze_grace")]
+    pub freeze_grace_sec: u64,
     #[serde(default = "default_true")]
     pub require_internet: bool,
     pub auto_start_watchdog: bool,
@@ -140,6 +151,12 @@ pub struct AppConfig {
     #[serde(default = "default_win_h")]
     pub window_height: i32,
     pub window_monitor: usize,
+    #[serde(default = "default_window_gap")]
+    pub window_gap_px: i32,
+    #[serde(default = "default_fps_cap")]
+    pub fps_cap: u32,
+    #[serde(default)]
+    pub low_graphics_mode: bool,
     pub discord_webhook_url: String,
     #[serde(default = "default_game_presets")]
     pub game_presets: Vec<GamePreset>,
@@ -159,6 +176,7 @@ impl Default for AppConfig {
             join_timeout_sec: 70,
             load_timeout_sec: 65,
             relaunch_cooldown_sec: 45,
+            freeze_grace_sec: 20,
             require_internet: true,
             auto_start_watchdog: false,
             launch_stagger_sec: 8,
@@ -172,6 +190,9 @@ impl Default for AppConfig {
             window_width: 800,
             window_height: 600,
             window_monitor: 0,
+            window_gap_px: 0,
+            fps_cap: 60,
+            low_graphics_mode: false,
             discord_webhook_url: String::new(),
             game_presets: default_game_presets(),
         }
@@ -243,11 +264,27 @@ pub fn normalize_config(mut cfg: AppConfig) -> AppConfig {
     ) {
         cfg.accent_theme = "emerald".to_string();
     }
-    if cfg.window_layout_mode != "grid" && cfg.window_layout_mode != "custom_size" {
+    if !matches!(
+        cfg.window_layout_mode.as_str(),
+        "split_50_50"
+            | "split_65_35"
+            | "left_main_2_right"
+            | "grid_2x2"
+            | "cols_3"
+            | "grid"
+            | "custom_size"
+    ) {
         cfg.window_layout_mode = "grid".to_string();
     }
+    cfg.freeze_grace_sec = cfg.freeze_grace_sec.min(600);
     cfg.window_width = cfg.window_width.clamp(320, 7680);
     cfg.window_height = cfg.window_height.clamp(240, 4320);
+    cfg.window_gap_px = cfg.window_gap_px.clamp(0, 48);
+    cfg.fps_cap = if cfg.fps_cap == 0 {
+        0
+    } else {
+        cfg.fps_cap.clamp(10, 240)
+    };
     cfg.game_presets = normalize_game_presets(cfg.game_presets);
     cfg
 }
