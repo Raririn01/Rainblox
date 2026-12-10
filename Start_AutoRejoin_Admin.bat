@@ -1,18 +1,16 @@
 @echo off
 cd /d "%~dp0"
-for /f "delims=" %%P in ('where pythonw 2^>nul') do (
-    set "PY_EXE=%%P"
-    goto :got_py
+set "BIN=%~dp0rainblox.exe"
+if not exist "%BIN%" set "BIN=%~dp0target\release\rainblox.exe"
+if not exist "%BIN%" set "BIN=%~dp0target\x86_64-pc-windows-gnullvm\release\rainblox.exe"
+if not exist "%BIN%" (
+    echo rainblox.exe not found. Run Start_AutoRejoin.bat or cargo build --release first.
+    pause
+    exit /b 1
 )
-for /f "delims=" %%P in ('where python 2^>nul') do (
-    set "PY_EXE=%%P"
-    goto :got_py
-)
-set "PY_EXE=python"
-:got_py
 net session >nul 2>&1
-if %errorlevel%==0 (
-    start "" "%PY_EXE%" "%~dp0app.py" --autostart %*
+if %ERRORLEVEL%==0 (
+    start "" "%BIN%" --autostart %*
     exit /b 0
 )
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%PY_EXE%' -ArgumentList '\"%~dp0app.py\" --autostart' -WorkingDirectory '%~dp0' -Verb RunAs"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%BIN%' -ArgumentList '--autostart' -WorkingDirectory '%~dp0' -Verb RunAs"

@@ -1,0 +1,1890 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::Local;
+use serde::Serialize;
+
+use crate::accounts::{AccountProfile, AccountStore};
+use crate::config::{
+    build_player_protocol_uri, extract_private_server_code, redact_launch_uri, AppConfig,
+    DEFAULT_PLACE_ID, DEFAULT_UNIVERSE_ID,
+};
+use crate::log_parser::{
+    evaluate_loading_stall, list_roblox_player_logs, LogFileMetadata, LogStateParser,
+};
+use crate::roblox_api::{send_discord_webhook, RobloxApiError, RobloxAuthClient};
+use crate::win32::{
+    arrange_roblox_windows, check_internet, clear_roblox_shared_cookies, default_log_dir,
+    find_roblox_player_exe, get_process_creation_time, get_roblox_pids,
+    get_visible_roblox_window_pids, is_admin, kill_roblox_pid, launch_roblox_protocol,
+    MultiInstanceGuard,
+};
+
+pub trait WatchdogHooks: Send + Sync {
+    fn get_pids(&self) -> Vec<u32>;
+    fn get_visible_pids(&self, candidate_pids: &[u32]) -> Vec<u32>;
+    fn get_pid_ctime(&self, pid: u32) -> Option<f64>;
+    fn kill_pid(&self, pid: u32) -> Result<(), String>;
+    fn launch_protocol(&self, uri: &str) -> Result<Option<u32>, String>;
+    fn check_internet(&self) -> bool;
+    fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError>;
+    fn resolve_share_link(&self, cookie: &str, code: &str) -> (String, String);
+    fn tile_windows(
+        &self,
+        pids: &[u32],
+        titles: &HashMap<u32, String>,
+        monitor_index: usize,
+        mode: &str,
+        width: i32,
+        height: i32,
+    ) -> usize;
+    fn send_webhook(&self, url: &str, title: &str, desc: &str, color: u32);
+    fn clear_cookies(&self) -> bool;
+    fn clock_mono(&self) -> f64;
+    fn wall_clock(&self) -> f64;
+    fn sleep(&self, secs: f64);
+    fn player_exe(&self) -> String;
+}
+
+pub struct LiveWatchdogHooks {
+    auth: RobloxAuthClient,
+    start_instant: Instant,
+}
+
+impl LiveWatchdogHooks {
+    pub fn new(auth: RobloxAuthClient) -> Self {
+        Self {
+            auth,
+            start_instant: Instant::now(),
+        }
+    }
+}
+
+impl WatchdogHooks for LiveWatchdogHooks {
+    fn get_pids(&self) -> Vec<u32> {
+        get_roblox_pids()
+    }
+    fn get_visible_pids(&self, candidate_pids: &[u32]) -> Vec<u32> {
+        get_visible_roblox_window_pids(candidate_pids)
+    }
+    fn get_pid_ctime(&self, pid: u32) -> Option<f64> {
+        get_process_creation_time(pid)
+    }
+    fn kill_pid(&self, pid: u32) -> Result<(), String> {
+        kill_roblox_pid(pid)
+    }
+    fn launch_protocol(&self, uri: &str) -> Result<Option<u32>, String> {
+        launch_roblox_protocol(uri, true)
+    }
+    fn check_internet(&self) -> bool {
+        check_internet()
+    }
+    fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError> {
+        self.auth.fetch_auth_ticket(cookie)
+    }
+    fn resolve_share_link(&self, cookie: &str, code: &str) -> (String, String) {
+        self.auth.resolve_share_link(cookie, code)
+    }
+    fn tile_windows(
+        &self,
+        pids: &[u32],
+        titles: &HashMap<u32, String>,
+        monitor_index: usize,
+        mode: &str,
+        width: i32,
+        height: i32,
+    ) -> usize {
+        arrange_roblox_windows(pids, titles, monitor_index, mode, width, height)
+    }
+    fn send_webhook(&self, url: &str, title: &str, desc: &str, color: u32) {
+        if !url.trim().is_empty() {
+            let _ = send_discord_webhook(url, title, desc, color);
+        }
+    }
+    fn clear_cookies(&self) -> bool {
+        clear_roblox_shared_cookies(None)
+    }
+    fn clock_mono(&self) -> f64 {
+        self.start_instant.elapsed().as_secs_f64()
+    }
+    fn wall_clock(&self) -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+    fn sleep(&self, secs: f64) {
+        if secs > 0.0 {
+            thread::sleep(Duration::from_secs_f64(secs));
+        }
+    }
+    fn player_exe(&self) -> String {
+        find_roblox_player_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountSnapshot {
+    pub account_id: String,
+    pub label: String,
+    pub username: String,
+    pub display_name: String,
+    pub user_id: String,
+    pub enabled: bool,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub window_visible: bool,
+    pub log_file: String,
+    pub place_id: String,
+    pub game_name: String,
+    pub rejoin_count: u32,
+    pub last_event: String,
+    pub launch_uri: String,
+    pub last_used_at: f64,
+    pub group_tag: String,
+    pub game_preset_id: String,
+    pub join_mode: String,
+    pub periodic_restart_min: u32,
+    pub max_retries: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiWatchdogSnapshot {
+    pub running: bool,
+    pub overall_status: String,
+    pub is_admin: bool,
+    pub multi_lock_status: String,
+    pub multi_lock_detail: String,
+    pub player_exe: String,
+    pub all_pids: Vec<u32>,
+    pub visible_pids: Vec<u32>,
+    pub accounts: Vec<AccountSnapshot>,
+}
+
+struct AccountSlot {
+    profile: AccountProfile,
+    parser: LogStateParser,
+    pid: Option<u32>,
+    log_path: Option<PathBuf>,
+    retired_logs: HashSet<PathBuf>,
+    launch_btid: String,
+    launched_wall: f64,
+    status: String,
+    last_event: String,
+    last_redacted_uri: String,
+    rejoin_count: u32,
+    last_relaunch_at: Option<f64>,
+    extra_cooldown_until: Option<f64>,
+    tray_since: Option<f64>,
+    offline_logged: bool,
+    admin_warned: bool,
+    auth_failed: bool,
+    fatal_paused: bool,
+    consecutive_failures: u32,
+    in_game_since: Option<f64>,
+    was_game_loaded: bool,
+}
+
+impl AccountSlot {
+    fn new(profile: AccountProfile, now: f64) -> Self {
+        let status = if profile.enabled {
+            "STOPPED".to_string()
+        } else {
+            "DISABLED".to_string()
+        };
+        let last_event = if profile.enabled {
+            "Ready".to_string()
+        } else {
+            "Disabled by user".to_string()
+        };
+        Self {
+            profile,
+            parser: LogStateParser::new(now),
+            pid: None,
+            log_path: None,
+            retired_logs: HashSet::new(),
+            launch_btid: String::new(),
+            launched_wall: 0.0,
+            status,
+            last_event,
+            last_redacted_uri: String::new(),
+            rejoin_count: 0,
+            last_relaunch_at: None,
+            extra_cooldown_until: None,
+            tray_since: None,
+            offline_logged: false,
+            admin_warned: false,
+            auth_failed: false,
+            fatal_paused: false,
+            consecutive_failures: 0,
+            in_game_since: None,
+            was_game_loaded: false,
+        }
+    }
+}
+
+pub type CookieGetter = Arc<dyn Fn(&AccountProfile) -> Result<String, String> + Send + Sync>;
+pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct WatchdogEngine {
+    pub config: AppConfig,
+    hooks: Arc<dyn WatchdogHooks>,
+    cookie_getter: CookieGetter,
+    multi_guard: Arc<MultiInstanceGuard>,
+    log_dir: PathBuf,
+    post_kill_delay_sec: f64,
+    on_log: Option<LogSink>,
+    on_profile_updated: Option<Arc<dyn Fn(&[AccountProfile]) + Send + Sync>>,
+    slots: Vec<AccountSlot>,
+    running: bool,
+    last_any_launch_at: Option<f64>,
+    last_pids: Vec<u32>,
+    last_visible_pids: Vec<u32>,
+}
+
+impl WatchdogEngine {
+    pub fn new(
+        config: AppConfig,
+        accounts: Vec<AccountProfile>,
+        hooks: Arc<dyn WatchdogHooks>,
+        cookie_getter: CookieGetter,
+        multi_guard: Arc<MultiInstanceGuard>,
+        log_dir: Option<PathBuf>,
+        post_kill_delay_sec: f64,
+    ) -> Self {
+        let now = hooks.clock_mono();
+        let slots = accounts
+            .into_iter()
+            .map(|p| AccountSlot::new(p, now))
+            .collect();
+        Self {
+            config,
+            hooks,
+            cookie_getter,
+            multi_guard,
+            log_dir: log_dir.unwrap_or_else(default_log_dir),
+            post_kill_delay_sec,
+            on_log: None,
+            on_profile_updated: None,
+            slots,
+            running: false,
+            last_any_launch_at: None,
+            last_pids: Vec::new(),
+            last_visible_pids: Vec::new(),
+        }
+    }
+
+    pub fn set_callbacks(
+        &mut self,
+        on_log: Option<LogSink>,
+        on_profile_updated: Option<Arc<dyn Fn(&[AccountProfile]) + Send + Sync>>,
+    ) {
+        self.on_log = on_log;
+        self.on_profile_updated = on_profile_updated;
+    }
+
+    pub fn set_running(&mut self, running: bool) {
+        self.running = running;
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn accounts(&self) -> Vec<AccountProfile> {
+        self.slots.iter().map(|s| s.profile.clone()).collect()
+    }
+
+    pub fn update_config(&mut self, cfg: AppConfig) {
+        self.config = cfg;
+    }
+
+    pub fn set_accounts(&mut self, accounts: Vec<AccountProfile>) {
+        let now = self.hooks.clock_mono();
+        let mut existing: HashMap<String, AccountSlot> = self
+            .slots
+            .drain(..)
+            .map(|s| (s.profile.account_id.clone(), s))
+            .collect();
+        let mut new_slots = Vec::with_capacity(accounts.len());
+        for acc in accounts {
+            if let Some(mut prev) = existing.remove(&acc.account_id) {
+                let was_disabled = !prev.profile.enabled;
+                let cookie_changed = prev.profile.encrypted_cookie != acc.encrypted_cookie;
+                prev.profile = acc;
+                if cookie_changed {
+                    prev.auth_failed = false;
+                }
+                if !prev.profile.enabled {
+                    prev.status = "DISABLED".to_string();
+                    prev.last_event = "Disabled by user".to_string();
+                } else if was_disabled {
+                    prev.fatal_paused = false;
+                    prev.extra_cooldown_until = None;
+                    if prev.pid.is_none() {
+                        prev.status = "STOPPED".to_string();
+                        prev.last_event = "Ready".to_string();
+                    }
+                }
+                new_slots.push(prev);
+            } else {
+                new_slots.push(AccountSlot::new(acc, now));
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    fn emit_log(&self, msg: &str) {
+        if let Some(ref sink) = self.on_log {
+            sink(msg);
+        }
+    }
+
+    fn persist_profiles(&self) {
+        if let Some(ref cb) = self.on_profile_updated {
+            let list: Vec<AccountProfile> = self.slots.iter().map(|s| s.profile.clone()).collect();
+            cb(&list);
+        }
+    }
+
+    fn notify_webhook(&self, title: &str, desc: &str, color: u32) {
+        let url = self.config.discord_webhook_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let hooks = Arc::clone(&self.hooks);
+        let t = title.to_string();
+        let d = desc.to_string();
+        thread::spawn(move || {
+            hooks.send_webhook(&url, &t, &d, color);
+        });
+    }
+
+    fn resolve_game_name(&self, place_id: &str, preset_id: &str) -> String {
+        if !preset_id.trim().is_empty() {
+            if let Some(p) = self
+                .config
+                .game_presets
+                .iter()
+                .find(|p| p.preset_id == preset_id)
+            {
+                return p.name.clone();
+            }
+        }
+        if let Some(p) = self
+            .config
+            .game_presets
+            .iter()
+            .find(|p| p.place_id == place_id)
+        {
+            return p.name.clone();
+        }
+        if place_id == self.config.place_id && !self.config.game_name.trim().is_empty() {
+            return self.config.game_name.clone();
+        }
+        format!("Place {place_id}")
+    }
+
+    fn slot_target(&self, slot: &AccountSlot) -> (String, String, String) {
+        let preset = if !slot.profile.game_preset_id.trim().is_empty() {
+            self.config
+                .game_presets
+                .iter()
+                .find(|p| p.preset_id == slot.profile.game_preset_id.trim())
+        } else {
+            None
+        };
+        let place_id = if !slot.profile.place_id.trim().is_empty() {
+            slot.profile.place_id.trim().to_string()
+        } else if let Some(pr) = preset {
+            if !pr.place_id.trim().is_empty() {
+                pr.place_id.trim().to_string()
+            } else {
+                self.config.place_id.clone()
+            }
+        } else if !self.config.place_id.trim().is_empty() {
+            self.config.place_id.trim().to_string()
+        } else {
+            DEFAULT_PLACE_ID.to_string()
+        };
+
+        let ps_candidate = if !slot.profile.private_server_url.trim().is_empty() {
+            slot.profile.private_server_url.trim().to_string()
+        } else if let Some(pr) = preset {
+            if !pr.private_server_url.trim().is_empty() {
+                pr.private_server_url.trim().to_string()
+            } else {
+                self.config.private_server_url.trim().to_string()
+            }
+        } else {
+            self.config.private_server_url.trim().to_string()
+        };
+
+        let job_candidate = slot.profile.job_id.trim().to_string();
+        match slot.profile.join_mode.trim().to_ascii_lowercase().as_str() {
+            "public" => (place_id, String::new(), String::new()),
+            "private" => (place_id, ps_candidate, String::new()),
+            "job" => (place_id, String::new(), job_candidate),
+            _ => (place_id, ps_candidate, job_candidate),
+        }
+    }
+
+    fn slot_timing(&self, slot: &AccountSlot) -> (f64, f64, f64, f64) {
+        let disc = slot
+            .profile
+            .disconnect_grace_sec
+            .unwrap_or(self.config.disconnect_grace_sec)
+            .max(1) as f64;
+        let tp = slot
+            .profile
+            .teleport_grace_sec
+            .unwrap_or(self.config.teleport_grace_sec)
+            .max(1) as f64;
+        let cd = slot
+            .profile
+            .relaunch_cooldown_sec
+            .unwrap_or(self.config.relaunch_cooldown_sec)
+            .max(1) as f64;
+        let jt = slot
+            .profile
+            .join_timeout_sec
+            .unwrap_or(self.config.join_timeout_sec)
+            .max(1) as f64;
+        (disc, tp, cd, jt)
+    }
+
+    fn cooldown_remaining(&self, slot: &AccountSlot, now: f64) -> f64 {
+        let normal_rem = slot
+            .last_relaunch_at
+            .map(|last| {
+                let (_, _, cd, _) = self.slot_timing(slot);
+                (cd - (now - last)).max(0.0)
+            })
+            .unwrap_or(0.0);
+        let extra_rem = slot
+            .extra_cooldown_until
+            .map(|until| (until - now).max(0.0))
+            .unwrap_or(0.0);
+        normal_rem.max(extra_rem)
+    }
+
+    fn stagger_remaining(&self, now: f64) -> f64 {
+        let Some(last) = self.last_any_launch_at else {
+            return 0.0;
+        };
+        let stagger = self.config.launch_stagger_sec as f64;
+        (stagger - (now - last)).max(0.0)
+    }
+
+    fn pick_pid_for_meta(
+        meta: &LogFileMetadata,
+        unclaimed_pids: &[u32],
+        pid_ctimes: &HashMap<u32, Option<f64>>,
+        allow_fallback_without_ctime: bool,
+    ) -> Option<u32> {
+        let target_ts = meta.created_utc.unwrap_or(meta.mtime);
+        let mut best_pid: Option<u32> = None;
+        let max_diff = if meta.is_closed { 3.0f64 } else { 45.0f64 };
+        let mut best_diff = max_diff;
+        for &pid in unclaimed_pids {
+            if let Some(Some(ctime)) = pid_ctimes.get(&pid) {
+                let diff = (ctime - target_ts).abs();
+                if diff <= best_diff {
+                    best_diff = diff;
+                    best_pid = Some(pid);
+                }
+            }
+        }
+        if best_pid.is_none()
+            && !meta.is_closed
+            && allow_fallback_without_ctime
+            && unclaimed_pids.len() == 1
+            && pid_ctimes.get(&unclaimed_pids[0]).copied().flatten().is_none()
+        {
+            return Some(unclaimed_pids[0]);
+        }
+        best_pid
+    }
+
+    fn build_global_pid_meta_map(
+        pids: &[u32],
+        pid_ctimes: &HashMap<u32, Option<f64>>,
+        log_metas: &[LogFileMetadata],
+        claimed_logs: &HashSet<PathBuf>,
+    ) -> HashMap<u32, usize> {
+        let mut candidates: Vec<(u8, f64, u32, usize)> = Vec::new();
+        for &pid in pids {
+            let Some(Some(ctime)) = pid_ctimes.get(&pid) else {
+                continue;
+            };
+            for (meta_idx, meta) in log_metas.iter().enumerate() {
+                let resolved =
+                    std::fs::canonicalize(&meta.path).unwrap_or_else(|_| meta.path.clone());
+                if claimed_logs.contains(&resolved) {
+                    continue;
+                }
+                let target_ts = meta.created_utc.unwrap_or(meta.mtime);
+                let diff = (*ctime - target_ts).abs();
+                if meta.is_closed && diff > 3.0 {
+                    continue;
+                }
+                if !meta.is_closed && diff > 45.0 {
+                    continue;
+                }
+                let closed_rank = if meta.is_closed { 1u8 } else { 0u8 };
+                candidates.push((closed_rank, diff, pid, meta_idx));
+            }
+        }
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+
+        let mut used_pids = HashSet::new();
+        let mut used_metas = HashSet::new();
+        let mut pid_to_meta = HashMap::new();
+        for (_, _, pid, meta_idx) in candidates {
+            if used_pids.insert(pid) && used_metas.insert(meta_idx) {
+                pid_to_meta.insert(pid, meta_idx);
+            }
+        }
+        pid_to_meta
+    }
+
+    fn find_duplicate_pids_for_uid(
+        &self,
+        uid: &str,
+        keep_pid: Option<u32>,
+        live_pids: &[u32],
+        log_metas: &[LogFileMetadata],
+    ) -> Vec<u32> {
+        if uid.is_empty() || live_pids.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let pid_ctimes: HashMap<u32, Option<f64>> = live_pids
+            .iter()
+            .map(|&p| (p, self.hooks.get_pid_ctime(p)))
+            .collect();
+        let empty_claimed = HashSet::new();
+        let global_map =
+            Self::build_global_pid_meta_map(live_pids, &pid_ctimes, log_metas, &empty_claimed);
+
+        for &pid in live_pids {
+            if Some(pid) == keep_pid {
+                continue;
+            }
+            let bound_to_same = self
+                .slots
+                .iter()
+                .any(|s| s.pid == Some(pid) && s.profile.user_id == uid);
+            let mapped_to_same = global_map
+                .get(&pid)
+                .and_then(|&idx| log_metas.get(idx))
+                .is_some_and(|m| m.rbxuid == uid && !m.is_closed);
+            if bound_to_same || mapped_to_same {
+                out.push(pid);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn sweep_duplicate_pids_for_slot(
+        &mut self,
+        idx: usize,
+        keep_pid: Option<u32>,
+        log_metas: &[LogFileMetadata],
+    ) {
+        let uid = self.slots[idx].profile.user_id.clone();
+        if uid.is_empty() {
+            return;
+        }
+        let live_pids = self.hooks.get_pids();
+        let dups = self.find_duplicate_pids_for_uid(&uid, keep_pid, &live_pids, log_metas);
+        if dups.is_empty() {
+            return;
+        }
+        let lbl = self.slots[idx].profile.label();
+        for dup_pid in dups {
+            if self.hooks.kill_pid(dup_pid).is_ok() {
+                self.emit_log(&format!(
+                    "[{lbl}] Closed duplicate/orphaned window PID {dup_pid} to prevent Error 273 loop."
+                ));
+            }
+            for s in &mut self.slots {
+                if s.pid == Some(dup_pid) {
+                    if let Some(lp) = s.log_path.take() {
+                        let resolved = std::fs::canonicalize(&lp).unwrap_or(lp);
+                        s.retired_logs.insert(resolved);
+                    }
+                    s.pid = None;
+                    s.tray_since = None;
+                    s.launch_btid.clear();
+                    s.launched_wall = 0.0;
+                }
+            }
+        }
+    }
+
+    fn reconcile_bindings(
+        &mut self,
+        live_pids: &[u32],
+        log_metas: &[LogFileMetadata],
+        now: f64,
+    ) {
+        let live_set: HashSet<u32> = live_pids.iter().copied().collect();
+        for slot in &mut self.slots {
+            if let Some(pid) = slot.pid {
+                if !live_set.contains(&pid) {
+                    if let Some(ref lp) = slot.log_path {
+                        let resolved = std::fs::canonicalize(lp).unwrap_or_else(|_| lp.clone());
+                        slot.retired_logs.insert(resolved);
+                    }
+                    slot.log_path = None;
+                    slot.pid = None;
+                    slot.tray_since = None;
+                    slot.launch_btid.clear();
+                    slot.launched_wall = 0.0;
+                }
+            }
+        }
+
+        let claimed_pids: HashSet<u32> = self.slots.iter().filter_map(|s| s.pid).collect();
+        let mut claimed_logs: HashSet<PathBuf> = self
+            .slots
+            .iter()
+            .filter_map(|s| {
+                s.log_path
+                    .as_ref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            })
+            .collect();
+
+        let mut unclaimed_pids: Vec<u32> = live_pids
+            .iter()
+            .copied()
+            .filter(|p| !claimed_pids.contains(p))
+            .collect();
+        let pid_ctimes: HashMap<u32, Option<f64>> = unclaimed_pids
+            .iter()
+            .map(|&p| (p, self.hooks.get_pid_ctime(p)))
+            .collect();
+
+        let global_pid_to_meta =
+            Self::build_global_pid_meta_map(&unclaimed_pids, &pid_ctimes, log_metas, &claimed_logs);
+        let mut meta_to_global_pid: HashMap<usize, u32> = HashMap::new();
+        for (&pid, &meta_idx) in &global_pid_to_meta {
+            meta_to_global_pid.insert(meta_idx, pid);
+        }
+
+        // 1. Bind by launch_btid
+        for slot in &mut self.slots {
+            if slot.log_path.is_some() || slot.launch_btid.is_empty() {
+                continue;
+            }
+            for (meta_idx, meta) in log_metas.iter().enumerate() {
+                let resolved = std::fs::canonicalize(&meta.path).unwrap_or_else(|_| meta.path.clone());
+                if claimed_logs.contains(&resolved) || slot.retired_logs.contains(&resolved) {
+                    continue;
+                }
+                if meta.btid == slot.launch_btid {
+                    slot.log_path = Some(meta.path.clone());
+                    slot.parser.reset(now, "UNKNOWN");
+                    claimed_logs.insert(resolved);
+                    if slot.pid.is_none() && !unclaimed_pids.is_empty() {
+                        if let Some(&gpid) = meta_to_global_pid.get(&meta_idx) {
+                            if unclaimed_pids.contains(&gpid) {
+                                slot.pid = Some(gpid);
+                                unclaimed_pids.retain(|&x| x != gpid);
+                                break;
+                            }
+                        }
+                        if let Some(bpid) = Self::pick_pid_for_meta(
+                            meta,
+                            &unclaimed_pids,
+                            &pid_ctimes,
+                            false,
+                        ) {
+                            let belongs_elsewhere = global_pid_to_meta
+                                .get(&bpid)
+                                .and_then(|&other_idx| log_metas.get(other_idx))
+                                .is_some_and(|m| {
+                                    !m.rbxuid.is_empty()
+                                        && !slot.profile.user_id.is_empty()
+                                        && m.rbxuid != slot.profile.user_id
+                                });
+                            if !belongs_elsewhere {
+                                slot.pid = Some(bpid);
+                                unclaimed_pids.retain(|&x| x != bpid);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 2. Bind by authenticated rbxuid using global closest-pair first
+        for slot in &mut self.slots {
+            if slot.log_path.is_some() || slot.profile.user_id.is_empty() {
+                continue;
+            }
+            if slot.pid.is_some() {
+                for meta in log_metas {
+                    let resolved =
+                        std::fs::canonicalize(&meta.path).unwrap_or_else(|_| meta.path.clone());
+                    if claimed_logs.contains(&resolved) || slot.retired_logs.contains(&resolved) {
+                        continue;
+                    }
+                    if meta.rbxuid != slot.profile.user_id || meta.is_closed {
+                        continue;
+                    }
+                    let log_ts = meta.created_utc.unwrap_or(meta.mtime);
+                    if slot.launched_wall > 0.0 && log_ts < slot.launched_wall - 10.0 {
+                        continue;
+                    }
+                    slot.log_path = Some(meta.path.clone());
+                    slot.parser.reset(now, "UNKNOWN");
+                    claimed_logs.insert(resolved);
+                    break;
+                }
+                continue;
+            }
+
+            if slot.launched_wall == 0.0 && !unclaimed_pids.is_empty() {
+                // Global closest-pair candidates whose rbxuid matches this account (newest first)
+                let mut best_global: Option<(f64, u32, usize)> = None;
+                for &pid in &unclaimed_pids {
+                    let Some(&meta_idx) = global_pid_to_meta.get(&pid) else {
+                        continue;
+                    };
+                    let meta = &log_metas[meta_idx];
+                    if meta.is_closed || meta.rbxuid != slot.profile.user_id {
+                        continue;
+                    }
+                    let resolved =
+                        std::fs::canonicalize(&meta.path).unwrap_or_else(|_| meta.path.clone());
+                    if claimed_logs.contains(&resolved) || slot.retired_logs.contains(&resolved) {
+                        continue;
+                    }
+                    let ts = meta.created_utc.unwrap_or(meta.mtime);
+                    let replace = best_global.is_none_or(|(prev_ts, _, _)| ts > prev_ts);
+                    if replace {
+                        best_global = Some((ts, pid, meta_idx));
+                    }
+                }
+                if let Some((_, bpid, meta_idx)) = best_global {
+                    let meta = &log_metas[meta_idx];
+                    let resolved =
+                        std::fs::canonicalize(&meta.path).unwrap_or_else(|_| meta.path.clone());
+                    slot.pid = Some(bpid);
+                    slot.log_path = Some(meta.path.clone());
+                    slot.parser.reset(now, "UNKNOWN");
+                    unclaimed_pids.retain(|&x| x != bpid);
+                    claimed_logs.insert(resolved);
+                    continue;
+                }
+
+                // Only when no unclaimed PID has a creation time, fall back cautiously to newest non-closed log
+                let has_any_ctime = unclaimed_pids
+                    .iter()
+                    .any(|p| pid_ctimes.get(p).copied().flatten().is_some());
+                if !has_any_ctime {
+                    for (idx, meta) in log_metas.iter().enumerate() {
+                        if meta.is_closed || meta.rbxuid != slot.profile.user_id {
+                            continue;
+                        }
+                        let resolved =
+                            std::fs::canonicalize(&meta.path).unwrap_or_else(|_| meta.path.clone());
+                        if claimed_logs.contains(&resolved) || slot.retired_logs.contains(&resolved) {
+                            continue;
+                        }
+                        let allow_fb = idx < (live_pids.len() + 2).max(4);
+                        if let Some(bpid) =
+                            Self::pick_pid_for_meta(meta, &unclaimed_pids, &pid_ctimes, allow_fb)
+                        {
+                            slot.pid = Some(bpid);
+                            slot.log_path = Some(meta.path.clone());
+                            slot.parser.reset(now, "UNKNOWN");
+                            unclaimed_pids.retain(|&x| x != bpid);
+                            claimed_logs.insert(resolved);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback for Watchdog-launched processes without BTId/rbxuid yet
+        for slot in &mut self.slots {
+            if slot.log_path.is_some() || slot.pid.is_none() || slot.launched_wall <= 0.0 {
+                continue;
+            }
+            for meta in log_metas {
+                if meta.is_closed {
+                    continue;
+                }
+                let resolved = std::fs::canonicalize(&meta.path).unwrap_or_else(|_| meta.path.clone());
+                if claimed_logs.contains(&resolved) || slot.retired_logs.contains(&resolved) {
+                    continue;
+                }
+                let log_ts = meta.created_utc.unwrap_or(meta.mtime);
+                if log_ts < slot.launched_wall - 5.0 {
+                    continue;
+                }
+                if !meta.btid.is_empty()
+                    && !slot.launch_btid.is_empty()
+                    && meta.btid != slot.launch_btid
+                {
+                    continue;
+                }
+                if !meta.rbxuid.is_empty()
+                    && !slot.profile.user_id.is_empty()
+                    && meta.rbxuid != slot.profile.user_id
+                {
+                    continue;
+                }
+                slot.log_path = Some(meta.path.clone());
+                slot.parser.reset(now, "UNKNOWN");
+                claimed_logs.insert(resolved);
+                break;
+            }
+        }
+    }
+
+    fn ensure_multi_guard(&self) {
+        if self.config.enable_multi_instance {
+            let (st, _) = self.multi_guard.status();
+            if st == "DISABLED" {
+                let (new_st, detail) = self.multi_guard.acquire();
+                self.emit_log(&format!("Multi-instance guard: {new_st} — {detail}"));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trigger_slot_relaunch(
+        &mut self,
+        idx: usize,
+        reason: &str,
+        now: f64,
+        force_kill: bool,
+        bypass_cooldown: bool,
+        bypass_stagger: bool,
+        place_id_override: &str,
+        ps_override: &str,
+    ) -> bool {
+        if !self.slots[idx].profile.enabled {
+            self.slots[idx].status = "DISABLED".to_string();
+            self.slots[idx].last_event = "Disabled by user".to_string();
+            return false;
+        }
+        if self.config.require_internet && !self.hooks.check_internet() {
+            self.slots[idx].status = "OFFLINE".to_string();
+            self.slots[idx].last_event = "Waiting for internet connection".to_string();
+            if !self.slots[idx].offline_logged {
+                let lbl = self.slots[idx].profile.label();
+                self.emit_log(&format!("[{lbl}] Offline: waiting for connection before rejoining..."));
+                self.slots[idx].offline_logged = true;
+            }
+            return false;
+        }
+        self.slots[idx].offline_logged = false;
+
+        if !bypass_cooldown {
+            let rem = self.cooldown_remaining(&self.slots[idx], now);
+            if rem > 0.0 {
+                self.slots[idx].status = "COOLDOWN".to_string();
+                self.slots[idx].last_event = format!("{reason} (cooldown {}s)", rem as u64);
+                return false;
+            }
+        }
+
+        if !bypass_stagger {
+            let stag = self.stagger_remaining(now);
+            if stag > 0.0 {
+                self.slots[idx].status = "QUEUED".to_string();
+                self.slots[idx].last_event = format!("{reason} (stagger {}s)", stag as u64);
+                return false;
+            }
+        }
+
+        let max_retries = self.slots[idx].profile.max_retries;
+        if !bypass_cooldown && max_retries > 0 && self.slots[idx].consecutive_failures >= max_retries {
+            self.slots[idx].profile.enabled = false;
+            self.slots[idx].status = "DISABLED".to_string();
+            self.slots[idx].last_event = format!("Paused: reached max retries ({max_retries})");
+            let lbl = self.slots[idx].profile.label();
+            self.emit_log(&format!(
+                "[{lbl}] Auto-paused after {max_retries} consecutive rejoin attempts."
+            ));
+            self.notify_webhook(
+                &format!("Auto-Paused: {lbl}"),
+                &format!("Reached max retries ({max_retries}) on reason: {reason}"),
+                0xEF4444,
+            );
+            self.persist_profiles();
+            return false;
+        }
+
+        self.ensure_multi_guard();
+
+        let (mut place_id, mut ps_url, mut job_id) = self.slot_target(&self.slots[idx]);
+        if !place_id_override.trim().is_empty() {
+            place_id = place_id_override.trim().to_string();
+        }
+        if !ps_override.trim().is_empty() {
+            ps_url = ps_override.trim().to_string();
+            job_id.clear();
+        }
+
+        let profile_clone = self.slots[idx].profile.clone();
+        let lbl = profile_clone.label();
+        let cookie = match (self.cookie_getter)(&profile_clone) {
+            Ok(c) => c,
+            Err(e) => {
+                self.slots[idx].auth_failed = true;
+                self.slots[idx].status = "AUTH_ERROR".to_string();
+                self.slots[idx].last_event = e;
+                return false;
+            }
+        };
+
+        let mut resolved_code = String::new();
+        let lower_ps = ps_url.to_ascii_lowercase();
+        if lower_ps.contains("/share") && lower_ps.contains("code=") {
+            let share_code = extract_private_server_code(&ps_url);
+            if !share_code.is_empty() {
+                let (res_pid, res_code) = self.hooks.resolve_share_link(&cookie, &share_code);
+                if !res_pid.is_empty() && res_pid.chars().all(|c| c.is_ascii_digit()) {
+                    place_id = res_pid;
+                }
+                if !res_code.is_empty() {
+                    resolved_code = res_code;
+                }
+            }
+        }
+
+        let ticket = match self.hooks.fetch_auth_ticket(&cookie) {
+            Ok(t) => t,
+            Err(RobloxApiError::Auth(msg)) => {
+                self.slots[idx].auth_failed = true;
+                self.slots[idx].status = "AUTH_ERROR".to_string();
+                self.slots[idx].last_event = msg.clone();
+                self.emit_log(&format!("[{lbl}] Auth error: {msg} — update cookie."));
+                self.notify_webhook(&format!("Cookie Expired: {lbl}"), &msg, 0xEF4444);
+                return false;
+            }
+            Err(RobloxApiError::RateLimited(msg)) => {
+                self.slots[idx].last_relaunch_at = Some(now);
+                self.slots[idx].extra_cooldown_until = Some(now + 60.0);
+                self.last_any_launch_at = Some(now + 30.0);
+                self.slots[idx].status = "RATE_LIMITED".to_string();
+                self.slots[idx].last_event = msg.clone();
+                self.emit_log(&format!("[{lbl}] {msg} (waiting 60s)"));
+                return false;
+            }
+            Err(RobloxApiError::Transient(msg)) => {
+                self.slots[idx].last_relaunch_at = Some(now);
+                self.slots[idx].status = "COOLDOWN".to_string();
+                self.slots[idx].last_event = format!("Ticket error: {msg}");
+                self.emit_log(&format!("[{lbl}] Launch aborted: {msg}"));
+                return false;
+            }
+        };
+
+        let (uri, btid) = match build_player_protocol_uri(
+            &place_id,
+            &ticket,
+            &ps_url,
+            None,
+            &resolved_code,
+            &job_id,
+            None,
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.slots[idx].last_relaunch_at = Some(now);
+                self.slots[idx].status = "COOLDOWN".to_string();
+                self.slots[idx].last_event = msg;
+                return false;
+            }
+        };
+
+        if force_kill {
+            if let Some(target_pid) = self.slots[idx].pid {
+                let kill_res = self.hooks.kill_pid(target_pid);
+                if self.post_kill_delay_sec > 0.0 {
+                    let mut waited = 0.0;
+                    while waited < 3.0 {
+                        self.hooks.sleep(0.25);
+                        waited += 0.25;
+                        if !self.hooks.get_pids().contains(&target_pid) {
+                            break;
+                        }
+                    }
+                }
+                let still_alive = if kill_res.is_err() || self.post_kill_delay_sec > 0.0 {
+                    self.hooks.get_pids().contains(&target_pid)
+                } else {
+                    false
+                };
+                if (kill_res.is_err() || self.post_kill_delay_sec > 0.0) && still_alive {
+                    self.slots[idx].status = "NEED_ADMIN".to_string();
+                    self.slots[idx].last_event = kill_res
+                        .err()
+                        .unwrap_or_else(|| "Access Denied: Roblox runs as Admin".to_string());
+                    if !self.slots[idx].admin_warned {
+                        self.emit_log(&format!(
+                            "[{lbl}] Access denied closing PID {target_pid}. Click 'Run as Admin'."
+                        ));
+                        self.slots[idx].admin_warned = true;
+                    }
+                    return false;
+                }
+            }
+            let log_metas_for_sweep = list_roblox_player_logs(&self.log_dir, 40);
+            self.sweep_duplicate_pids_for_slot(idx, None, &log_metas_for_sweep);
+        }
+
+        if let Some(lp) = self.slots[idx].log_path.take() {
+            let resolved = std::fs::canonicalize(&lp).unwrap_or(lp);
+            self.slots[idx].retired_logs.insert(resolved);
+        }
+
+        let redacted = redact_launch_uri(&uri);
+        self.emit_log(&format!(
+            "[{lbl}] Rejoining PlaceId {place_id} ({reason}) -> {redacted}"
+        ));
+
+        let _ = self.hooks.clear_cookies();
+
+        let spawned_pid = match self.hooks.launch_protocol(&uri) {
+            Ok(p) => p,
+            Err(e) => {
+                self.slots[idx].last_relaunch_at = Some(now);
+                self.slots[idx].status = "NOT_RUNNING".to_string();
+                self.slots[idx].last_event = format!("Launch failed: {e}");
+                self.emit_log(&format!("[{lbl}] Launch failed: {e}"));
+                return false;
+            }
+        };
+
+        let wall_now = self.hooks.wall_clock();
+        let slot = &mut self.slots[idx];
+        slot.pid = spawned_pid;
+        slot.launch_btid = btid;
+        slot.launched_wall = wall_now;
+        slot.profile.last_used_at = wall_now;
+        slot.last_relaunch_at = Some(now);
+        self.last_any_launch_at = Some(now);
+        slot.rejoin_count += 1;
+        slot.in_game_since = None;
+        if bypass_cooldown {
+            slot.consecutive_failures = 0;
+        } else {
+            slot.consecutive_failures += 1;
+        }
+        slot.admin_warned = false;
+        slot.tray_since = None;
+        slot.auth_failed = false;
+        slot.status = "LAUNCHING".to_string();
+        slot.last_event = format!("Relaunched: {reason}");
+        slot.last_redacted_uri = redacted;
+        slot.parser.reset(now, "JOINING");
+        self.notify_webhook(
+            &format!("Rejoin: {lbl}"),
+            &format!("PlaceId: `{place_id}`\nReason: {reason}"),
+            0xF59E0B,
+        );
+        self.persist_profiles();
+        true
+    }
+
+    fn compute_overall_status(&self) -> String {
+        let enabled: Vec<&AccountSlot> = self.slots.iter().filter(|s| s.profile.enabled).collect();
+        if enabled.is_empty() {
+            return if self.slots.is_empty() {
+                "NO_ACCOUNTS".to_string()
+            } else {
+                "STOPPED".to_string()
+            };
+        }
+        let statuses: HashSet<&str> = enabled.iter().map(|s| s.status.as_str()).collect();
+        if statuses.contains("NEED_ADMIN") {
+            return "NEED_ADMIN".to_string();
+        }
+        if statuses.contains("AUTH_ERROR") {
+            return "AUTH_ERROR".to_string();
+        }
+        if statuses.contains("OFFLINE") && statuses.len() == 1 {
+            return "OFFLINE".to_string();
+        }
+        if enabled.iter().all(|s| s.status == "IN_GAME") {
+            return "IN_GAME".to_string();
+        }
+        if enabled.iter().any(|s| {
+            matches!(
+                s.status.as_str(),
+                "IN_GAME" | "LAUNCHING" | "JOINING" | "TELEPORTING" | "QUEUED" | "COOLDOWN"
+            )
+        }) {
+            return "PARTIAL".to_string();
+        }
+        enabled
+            .first()
+            .map(|s| s.status.clone())
+            .unwrap_or_else(|| "STOPPED".to_string())
+    }
+
+    pub fn build_snapshot(&self, override_stopped: bool) -> MultiWatchdogSnapshot {
+        let vis_set: HashSet<u32> = self.last_visible_pids.iter().copied().collect();
+        let (lock_st, lock_detail) = self.multi_guard.status();
+        let mut acc_snaps = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let (target_pid, _, _) = self.slot_target(slot);
+            let detected_place = if !slot.parser.info.place_id.is_empty() {
+                slot.parser.info.place_id.clone()
+            } else {
+                target_pid
+            };
+            let st = if !slot.profile.enabled {
+                if slot.fatal_paused {
+                    slot.status.clone()
+                } else {
+                    "DISABLED".to_string()
+                }
+            } else if override_stopped && !self.running {
+                "STOPPED".to_string()
+            } else {
+                slot.status.clone()
+            };
+            let game_name = self.resolve_game_name(&detected_place, &slot.profile.game_preset_id);
+            acc_snaps.push(AccountSnapshot {
+                account_id: slot.profile.account_id.clone(),
+                label: slot.profile.label(),
+                username: slot.profile.username.clone(),
+                display_name: slot.profile.display_name.clone(),
+                user_id: slot.profile.user_id.clone(),
+                enabled: slot.profile.enabled,
+                status: st,
+                pid: slot.pid,
+                window_visible: slot.pid.map(|p| vis_set.contains(&p)).unwrap_or(false),
+                log_file: slot
+                    .log_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                place_id: detected_place,
+                game_name,
+                rejoin_count: slot.rejoin_count,
+                last_event: slot.last_event.clone(),
+                launch_uri: slot.last_redacted_uri.clone(),
+                last_used_at: slot.profile.last_used_at,
+                group_tag: slot.profile.group_tag.clone(),
+                game_preset_id: slot.profile.game_preset_id.clone(),
+                join_mode: slot.profile.join_mode.clone(),
+                periodic_restart_min: slot.profile.periodic_restart_min,
+                max_retries: slot.profile.max_retries,
+            });
+        }
+        MultiWatchdogSnapshot {
+            running: self.running,
+            overall_status: if override_stopped && !self.running {
+                "STOPPED".to_string()
+            } else {
+                self.compute_overall_status()
+            },
+            is_admin: is_admin(),
+            multi_lock_status: lock_st,
+            multi_lock_detail: lock_detail,
+            player_exe: self.hooks.player_exe(),
+            all_pids: self.last_pids.clone(),
+            visible_pids: self.last_visible_pids.clone(),
+            accounts: acc_snaps,
+        }
+    }
+
+    pub fn inspect_snapshot(&mut self) -> MultiWatchdogSnapshot {
+        let now = self.hooks.clock_mono();
+        let live_pids = self.hooks.get_pids();
+        let vis_pids = self.hooks.get_visible_pids(&live_pids);
+        let vis_set: HashSet<u32> = vis_pids.iter().copied().collect();
+        self.last_pids = live_pids.clone();
+        self.last_visible_pids = vis_pids;
+
+        let log_metas = list_roblox_player_logs(&self.log_dir, 40);
+        self.reconcile_bindings(&live_pids, &log_metas, now);
+
+        for slot in &mut self.slots {
+            if !slot.profile.enabled {
+                if !slot.fatal_paused {
+                    slot.status = "DISABLED".to_string();
+                }
+                continue;
+            }
+            if let Some(lp) = slot.log_path.clone() {
+                slot.parser.poll_file(Some(&lp), now);
+            }
+            let info = &slot.parser.info;
+            if !self.running {
+                if let Some(pid) = slot.pid {
+                    if slot.log_path.is_some() {
+                        slot.status = info.state.clone();
+                        slot.last_event = info.last_event_text.clone();
+                    } else {
+                        slot.status = if vis_set.contains(&pid) {
+                            "JOINING".to_string()
+                        } else {
+                            "TRAY_ONLY".to_string()
+                        };
+                        slot.last_event = format!("Running PID {pid}");
+                    }
+                } else {
+                    slot.status = "STOPPED".to_string();
+                }
+            } else if slot.pid.is_none() {
+                slot.status = "NOT_RUNNING".to_string();
+            } else if let Some(pid) = slot.pid {
+                if !vis_set.contains(&pid) {
+                    slot.status = "TRAY_ONLY".to_string();
+                } else if slot.log_path.is_some() {
+                    slot.status = info.state.clone();
+                }
+            }
+        }
+        self.build_snapshot(!self.running)
+    }
+
+    pub fn step(&mut self) -> MultiWatchdogSnapshot {
+        let now = self.hooks.clock_mono();
+        let live_pids = self.hooks.get_pids();
+        let vis_pids = self.hooks.get_visible_pids(&live_pids);
+        let vis_set: HashSet<u32> = vis_pids.iter().copied().collect();
+        self.last_pids = live_pids.clone();
+        self.last_visible_pids = vis_pids;
+
+        let log_metas = list_roblox_player_logs(&self.log_dir, 40);
+        self.reconcile_bindings(&live_pids, &log_metas, now);
+
+        let tray_grace = self.config.tray_grace_sec as f64;
+        let load_timeout = self.config.load_timeout_sec as f64;
+        let mut any_newly_in_game = false;
+
+        let count = self.slots.len();
+        for idx in 0..count {
+            let (disc_grace, tp_grace, _cd, join_timeout) = self.slot_timing(&self.slots[idx]);
+            if self.slots[idx].fatal_paused {
+                continue;
+            }
+            if !self.slots[idx].profile.enabled {
+                self.slots[idx].status = "DISABLED".to_string();
+                self.slots[idx].last_event = "Disabled by user".to_string();
+                self.slots[idx].in_game_since = None;
+                continue;
+            }
+            if self.slots[idx].auth_failed {
+                self.slots[idx].status = "AUTH_ERROR".to_string();
+                self.slots[idx].in_game_since = None;
+                continue;
+            }
+
+            let Some(pid) = self.slots[idx].pid else {
+                self.slots[idx].tray_since = None;
+                self.slots[idx].in_game_since = None;
+                self.slots[idx].admin_warned = false;
+                if !self.slots[idx].launch_btid.is_empty() {
+                    if let Some(last) = self.slots[idx].last_relaunch_at {
+                        if (now - last) < 12.0 {
+                            self.slots[idx].status = "LAUNCHING".to_string();
+                            self.slots[idx].last_event = "Waiting for Roblox process...".to_string();
+                            continue;
+                        }
+                    }
+                }
+                self.slots[idx].status = "NOT_RUNNING".to_string();
+                self.trigger_slot_relaunch(
+                    idx,
+                    "Roblox closed / crashed",
+                    now,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                );
+                continue;
+            };
+
+            self.sweep_duplicate_pids_for_slot(idx, Some(pid), &log_metas);
+
+            if !vis_set.contains(&pid) {
+                self.slots[idx].in_game_since = None;
+                if self.slots[idx].tray_since.is_none() {
+                    self.slots[idx].tray_since = Some(now);
+                }
+                let tray_elapsed = (now - self.slots[idx].tray_since.unwrap_or(now)).max(0.0);
+                self.slots[idx].status = "TRAY_ONLY".to_string();
+                self.slots[idx].last_event =
+                    format!("Roblox in Tray only ({}s/{}s)", tray_elapsed as u64, tray_grace as u64);
+                if tray_elapsed >= tray_grace {
+                    self.trigger_slot_relaunch(
+                        idx,
+                        "Roblox in Tray only (no game window)",
+                        now,
+                        true,
+                        false,
+                        false,
+                        "",
+                        "",
+                    );
+                }
+                continue;
+            }
+
+            self.slots[idx].tray_since = None;
+            let prev_state = self.slots[idx].status.clone();
+            let lp_opt = self.slots[idx].log_path.clone();
+            if let Some(ref lp) = lp_opt {
+                self.slots[idx].parser.poll_file(Some(lp), now);
+            }
+            let info = self.slots[idx].parser.info.clone();
+            let elapsed = (now - info.state_since).max(0.0);
+
+            match info.state.as_str() {
+                "IN_GAME" => {
+                    let (stall_reason, load_event) = evaluate_loading_stall(
+                        &info,
+                        now,
+                        load_timeout,
+                        35.0,
+                        DEFAULT_UNIVERSE_ID,
+                    );
+                    if let Some(reason) = stall_reason {
+                        self.slots[idx].in_game_since = None;
+                        self.slots[idx].was_game_loaded = false;
+                        self.trigger_slot_relaunch(idx, &reason, now, true, false, false, "", "");
+                    } else {
+                        self.slots[idx].offline_logged = false;
+                        if info.game_loaded
+                            || (info.universe_id != DEFAULT_UNIVERSE_ID
+                                && info.load_stall_warning.is_empty())
+                        {
+                            self.slots[idx].consecutive_failures = 0;
+                        }
+                        if self.slots[idx].in_game_since.is_none() {
+                            self.slots[idx].in_game_since = Some(now);
+                        }
+                        self.slots[idx].status = "IN_GAME".to_string();
+                        self.slots[idx].last_event =
+                            load_event.unwrap_or_else(|| info.last_event_text.clone());
+                        if prev_state != "IN_GAME"
+                            || (info.game_loaded && !self.slots[idx].was_game_loaded)
+                        {
+                            any_newly_in_game = true;
+                        }
+                        self.slots[idx].was_game_loaded = info.game_loaded;
+                        let pr_min = self.slots[idx].profile.periodic_restart_min;
+                        if pr_min > 0 {
+                            let in_game_elapsed =
+                                (now - self.slots[idx].in_game_since.unwrap_or(now)).max(0.0);
+                            if in_game_elapsed >= (pr_min as f64) * 60.0 {
+                                let msg = format!("Scheduled restart ({pr_min}m)");
+                                self.trigger_slot_relaunch(
+                                    idx, &msg, now, true, false, false, "", "",
+                                );
+                            }
+                        }
+                    }
+                }
+                "TELEPORTING" => {
+                    self.slots[idx].in_game_since = None;
+                    self.slots[idx].status = "TELEPORTING".to_string();
+                    self.slots[idx].last_event = format!(
+                        "{} ({}s/{}s)",
+                        info.last_event_text, elapsed as u64, tp_grace as u64
+                    );
+                    if elapsed >= tp_grace {
+                        self.trigger_slot_relaunch(
+                            idx,
+                            "Teleport timed out",
+                            now,
+                            true,
+                            false,
+                            false,
+                            "",
+                            "",
+                        );
+                    }
+                }
+                "DISCONNECTED" => {
+                    self.slots[idx].in_game_since = None;
+                    if let Some(ref fatal) = info.fatal_status {
+                        self.slots[idx].profile.enabled = false;
+                        self.slots[idx].fatal_paused = true;
+                        self.slots[idx].status = fatal.clone();
+                        self.slots[idx].last_event = info.last_event_text.clone();
+                        let lbl = self.slots[idx].profile.label();
+                        self.emit_log(&format!("[{lbl}] Fatal Roblox error ({fatal}): {}", info.last_event_text));
+                        self.notify_webhook(&format!("{fatal}: {lbl}"), &info.last_event_text, 0xEF4444);
+                        self.persist_profiles();
+                        continue;
+                    }
+                    self.slots[idx].status = "DISCONNECTED".to_string();
+                    let effective_grace = info
+                        .fast_rejoin_grace_sec
+                        .map(|g| disc_grace.min(g))
+                        .unwrap_or_else(|| {
+                            if info.same_account_conflict {
+                                disc_grace.min(3.0)
+                            } else {
+                                disc_grace
+                            }
+                        });
+                    self.slots[idx].last_event = format!(
+                        "{} ({}s/{}s)",
+                        info.last_event_text, elapsed as u64, effective_grace as u64
+                    );
+                    if elapsed >= effective_grace {
+                        let why = if info.same_account_conflict {
+                            "Same account conflict (264/273/276) — relaunching with isolated AuthTicket"
+                                .to_string()
+                        } else if !info.last_reason.is_empty() {
+                            format!("Disconnected ({})", info.last_reason)
+                        } else {
+                            "Disconnected".to_string()
+                        };
+                        let extra_cd = info.backoff_cooldown_sec;
+                        let launched = self.trigger_slot_relaunch(
+                            idx, &why, now, true, false, false, "", "",
+                        );
+                        if launched {
+                            if let Some(min_cd) = extra_cd {
+                                self.slots[idx].extra_cooldown_until = Some(now + (min_cd as f64));
+                            }
+                        }
+                    }
+                }
+                "HOME_APP" => {
+                    self.slots[idx].in_game_since = None;
+                    self.slots[idx].status = "HOME_APP".to_string();
+                    self.slots[idx].last_event = format!(
+                        "On Roblox Home App ({}s/{}s)",
+                        elapsed as u64, disc_grace as u64
+                    );
+                    if elapsed >= disc_grace {
+                        self.trigger_slot_relaunch(
+                            idx,
+                            "Stuck on Roblox Home App",
+                            now,
+                            true,
+                            false,
+                            false,
+                            "",
+                            "",
+                        );
+                    }
+                }
+                _ => {
+                    self.slots[idx].in_game_since = None;
+                    self.slots[idx].status = info.state.clone();
+                    self.slots[idx].last_event = format!(
+                        "Waiting for connection ({}s/{}s)",
+                        elapsed as u64, join_timeout as u64
+                    );
+                    if elapsed >= join_timeout {
+                        self.trigger_slot_relaunch(
+                            idx,
+                            "Join/Load timed out",
+                            now,
+                            true,
+                            false,
+                            false,
+                            "",
+                            "",
+                        );
+                    }
+                }
+            }
+        }
+
+        if any_newly_in_game && self.slots.len() > 1 {
+            let _ = self.hooks.clear_cookies();
+        }
+        if any_newly_in_game && self.config.auto_tile_windows {
+            let pids_to_tile: Vec<u32> = self
+                .slots
+                .iter()
+                .filter_map(|s| s.pid.filter(|p| vis_set.contains(p)))
+                .collect();
+            let titles: HashMap<u32, String> = self
+                .slots
+                .iter()
+                .filter_map(|s| s.pid.map(|p| (p, s.profile.label())))
+                .collect();
+            if !pids_to_tile.is_empty() {
+                let _ = self.hooks.tile_windows(
+                    &pids_to_tile,
+                    &titles,
+                    self.config.window_monitor,
+                    &self.config.window_layout_mode,
+                    self.config.window_width,
+                    self.config.window_height,
+                );
+            }
+        }
+
+        self.build_snapshot(false)
+    }
+
+    pub fn launch_account_now(
+        &mut self,
+        account_id: &str,
+        place_id_override: &str,
+        ps_override: &str,
+        bypass_stagger: bool,
+    ) -> Result<(), String> {
+        let Some(idx) = self.slots.iter().position(|s| s.profile.account_id == account_id) else {
+            return Err("Account not found".to_string());
+        };
+        if !self.slots[idx].profile.enabled {
+            self.slots[idx].profile.enabled = true;
+            self.persist_profiles();
+        }
+        let now = self.hooks.clock_mono();
+        self.slots[idx].auth_failed = false;
+        self.slots[idx].fatal_paused = false;
+        self.slots[idx].extra_cooldown_until = None;
+        let ok = self.trigger_slot_relaunch(
+            idx,
+            "Manual launch",
+            now,
+            true,
+            true,
+            bypass_stagger,
+            place_id_override,
+            ps_override,
+        );
+        if !ok {
+            return Err(self.slots[idx].last_event.clone());
+        }
+        Ok(())
+    }
+
+    pub fn kill_account_now(&mut self, account_id: &str) -> Result<(), String> {
+        let Some(idx) = self.slots.iter().position(|s| s.profile.account_id == account_id) else {
+            return Err("Account not found".to_string());
+        };
+        self.slots[idx].profile.enabled = false;
+        if let Some(pid) = self.slots[idx].pid.take() {
+            if let Err(msg) = self.hooks.kill_pid(pid) {
+                self.slots[idx].pid = Some(pid);
+                self.slots[idx].status = "NEED_ADMIN".to_string();
+                self.slots[idx].last_event = msg.clone();
+                self.persist_profiles();
+                return Err(msg);
+            }
+        }
+        if let Some(lp) = self.slots[idx].log_path.take() {
+            let resolved = std::fs::canonicalize(&lp).unwrap_or(lp);
+            self.slots[idx].retired_logs.insert(resolved);
+        }
+        self.slots[idx].launch_btid.clear();
+        self.slots[idx].launched_wall = 0.0;
+        self.slots[idx].status = "DISABLED".to_string();
+        self.slots[idx].last_event = "Stopped by user".to_string();
+        let lbl = self.slots[idx].profile.label();
+        self.emit_log(&format!("[{lbl}] Stopped and moved to Inactive lane."));
+        self.persist_profiles();
+        Ok(())
+    }
+
+    pub fn tile_windows_now(&mut self) -> usize {
+        let live_pids = self.hooks.get_pids();
+        let vis_pids = self.hooks.get_visible_pids(&live_pids);
+        let vis_set: HashSet<u32> = vis_pids.iter().copied().collect();
+        let log_metas = list_roblox_player_logs(&self.log_dir, 40);
+        let now = self.hooks.clock_mono();
+        self.reconcile_bindings(&live_pids, &log_metas, now);
+
+        let mut pids: Vec<u32> = self
+            .slots
+            .iter()
+            .filter_map(|s| s.pid.filter(|p| vis_set.contains(p)))
+            .collect();
+        if pids.is_empty() {
+            pids = vis_pids;
+        }
+        let titles: HashMap<u32, String> = self
+            .slots
+            .iter()
+            .filter_map(|s| s.pid.map(|p| (p, s.profile.label())))
+            .collect();
+        let count = self.hooks.tile_windows(
+            &pids,
+            &titles,
+            self.config.window_monitor,
+            &self.config.window_layout_mode,
+            self.config.window_width,
+            self.config.window_height,
+        );
+        self.emit_log(&format!("Arranged {count} Roblox windows."));
+        count
+    }
+}
+
+pub struct WatchdogController {
+    engine: Arc<Mutex<WatchdogEngine>>,
+    latest_snapshot: Arc<Mutex<MultiWatchdogSnapshot>>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    store: AccountStore,
+}
+
+impl WatchdogController {
+    pub fn new(
+        config: AppConfig,
+        store: AccountStore,
+        auth: RobloxAuthClient,
+        multi_guard: Arc<MultiInstanceGuard>,
+    ) -> Self {
+        let accounts = store.load();
+        let hooks: Arc<dyn WatchdogHooks> = Arc::new(LiveWatchdogHooks::new(auth));
+        let mut engine =
+            WatchdogEngine::new(config.clone(), accounts, hooks, {
+                let s = store.clone();
+                Arc::new(move |prof| s.decrypt_cookie(prof))
+            }, multi_guard.clone(), None, 1.0);
+
+        let logs = Arc::new(Mutex::new(VecDeque::with_capacity(400)));
+        let logs_sink = Arc::clone(&logs);
+        let sink: LogSink = Arc::new(move |msg: &str| {
+            let ts = Local::now().format("%H:%M:%S");
+            let mut g = logs_sink.lock().expect("logs mutex");
+            if g.len() >= 400 {
+                g.pop_front();
+            }
+            g.push_back(format!("[{ts}] {msg}"));
+        });
+
+        let store_cb = store.clone();
+        let persist_cb: Arc<dyn Fn(&[AccountProfile]) + Send + Sync> =
+            Arc::new(move |list: &[AccountProfile]| {
+                let _ = store_cb.save(list);
+            });
+        engine.set_callbacks(Some(sink), Some(persist_cb));
+
+        let initial_snap = engine.inspect_snapshot();
+        Self {
+            engine: Arc::new(Mutex::new(engine)),
+            latest_snapshot: Arc::new(Mutex::new(initial_snap)),
+            logs,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+            store,
+        }
+    }
+
+    pub fn snapshot(&self) -> MultiWatchdogSnapshot {
+        self.latest_snapshot
+            .lock()
+            .expect("snap mutex")
+            .clone()
+    }
+
+    pub fn refresh_now(&self) -> MultiWatchdogSnapshot {
+        let snap = {
+            let mut eng = self.engine.lock().expect("engine mutex");
+            if eng.is_running() {
+                eng.step()
+            } else {
+                eng.inspect_snapshot()
+            }
+        };
+        *self.latest_snapshot.lock().expect("snap mutex") = snap.clone();
+        snap
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.engine.lock().expect("engine mutex").config.clone()
+    }
+
+    pub fn update_config(&self, cfg: AppConfig) {
+        self.engine.lock().expect("engine mutex").update_config(cfg);
+    }
+
+    pub fn reload_accounts_from_store(&self) -> MultiWatchdogSnapshot {
+        let list = self.store.load();
+        let snap = {
+            let mut eng = self.engine.lock().expect("engine mutex");
+            eng.set_accounts(list);
+            eng.inspect_snapshot()
+        };
+        *self.latest_snapshot.lock().expect("snap mutex") = snap.clone();
+        snap
+    }
+
+    pub fn logs(&self) -> Vec<String> {
+        self.logs.lock().expect("logs mutex").iter().cloned().collect()
+    }
+
+    pub fn clear_logs(&self) {
+        self.logs.lock().expect("logs mutex").clear();
+    }
+
+    pub fn append_log(&self, msg: &str) {
+        let ts = Local::now().format("%H:%M:%S");
+        let mut g = self.logs.lock().expect("logs mutex");
+        if g.len() >= 400 {
+            g.pop_front();
+        }
+        g.push_back(format!("[{ts}] {msg}"));
+    }
+
+    pub fn start(&self) {
+        let mut wg = self.worker.lock().expect("worker mutex");
+        if wg.is_some() {
+            return;
+        }
+        {
+            let mut eng = self.engine.lock().expect("engine mutex");
+            eng.set_running(true);
+            eng.ensure_multi_guard();
+            eng.emit_log("Watchdog started (multi-account).");
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+
+        let engine = Arc::clone(&self.engine);
+        let snap_cache = Arc::clone(&self.latest_snapshot);
+        let stop = Arc::clone(&self.stop_flag);
+        let handle = thread::Builder::new()
+            .name("RainbloxWatchdogLoop".to_string())
+            .spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let interval = {
+                        let mut eng = engine.lock().expect("engine mutex");
+                        let snap = eng.step();
+                        *snap_cache.lock().expect("snap mutex") = snap;
+                        eng.config.check_interval_sec.clamp(1, 30)
+                    };
+                    let steps = interval * 4;
+                    for _ in 0..steps {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .expect("spawn watchdog loop");
+        *wg = Some(handle);
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let handle = self.worker.lock().expect("worker mutex").take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        let snap = {
+            let mut eng = self.engine.lock().expect("engine mutex");
+            eng.set_running(false);
+            eng.emit_log("Watchdog stopped by user.");
+            eng.inspect_snapshot()
+        };
+        *self.latest_snapshot.lock().expect("snap mutex") = snap;
+    }
+
+    pub fn poll_idle_once(&self) {
+        let is_running = self.engine.lock().expect("engine mutex").is_running();
+        if !is_running {
+            let _ = self.refresh_now();
+        }
+    }
+
+    pub fn launch_account_now(
+        &self,
+        account_id: &str,
+        place_override: &str,
+        ps_override: &str,
+    ) -> Result<MultiWatchdogSnapshot, String> {
+        let mut eng = self.engine.lock().expect("engine mutex");
+        eng.launch_account_now(account_id, place_override, ps_override, true)?;
+        let snap = eng.build_snapshot(!eng.is_running());
+        *self.latest_snapshot.lock().expect("snap mutex") = snap.clone();
+        Ok(snap)
+    }
+
+    pub fn launch_selected(
+        &self,
+        ids: &[String],
+        place_override: &str,
+        ps_override: &str,
+    ) -> Result<usize, String> {
+        let mut launched = 0usize;
+        let mut list = self.store.load();
+        for acc in &mut list {
+            if ids.iter().any(|id| id == &acc.account_id) {
+                acc.enabled = true;
+            }
+        }
+        let _ = self.store.save(&list);
+        {
+            let mut eng = self.engine.lock().expect("engine mutex");
+            eng.set_accounts(list);
+            let stagger = eng.config.launch_stagger_sec;
+            for (idx, id) in ids.iter().enumerate() {
+                if eng.launch_account_now(id, place_override, ps_override, idx == 0).is_ok() {
+                    launched += 1;
+                    if idx + 1 < ids.len() && stagger > 0 {
+                        thread::sleep(Duration::from_millis((stagger as u64).min(15) * 1000));
+                    }
+                }
+            }
+            let snap = eng.build_snapshot(!eng.is_running());
+            *self.latest_snapshot.lock().expect("snap mutex") = snap;
+        }
+        Ok(launched)
+    }
+
+    pub fn rejoin_all_now(&self) -> usize {
+        let mut eng = self.engine.lock().expect("engine mutex");
+        let now = eng.hooks.clock_mono();
+        let n = eng.slots.len();
+        let mut count = 0usize;
+        for i in 0..n {
+            if eng.slots[i].profile.enabled
+                && eng.trigger_slot_relaunch(i, "Manual Rejoin All", now, true, true, true, "", "")
+            {
+                count += 1;
+            }
+        }
+        let snap = eng.build_snapshot(!eng.is_running());
+        *self.latest_snapshot.lock().expect("snap mutex") = snap;
+        count
+    }
+
+    pub fn kill_account_now(&self, account_id: &str) -> Result<MultiWatchdogSnapshot, String> {
+        let mut eng = self.engine.lock().expect("engine mutex");
+        eng.kill_account_now(account_id)?;
+        let snap = eng.build_snapshot(!eng.is_running());
+        *self.latest_snapshot.lock().expect("snap mutex") = snap.clone();
+        Ok(snap)
+    }
+
+    pub fn tile_windows_now(&self) -> usize {
+        let mut eng = self.engine.lock().expect("engine mutex");
+        eng.tile_windows_now()
+    }
+}

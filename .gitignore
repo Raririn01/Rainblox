@@ -1,16 +1,15 @@
-# Sensitive local account cookies (DPAPI-encrypted)
+# Sensitive local account cookies (DPAPI-encrypted) and live webhook config
 accounts.json
 accounts.json.tmp
+config.json
+config.json.tmp
 
-# Python bytecode & environments
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
+# Rust build outputs & executables
+/target/
+*.exe
 
-# Windows shortcuts, browser profiles & logs
+# Windows shortcuts, logs & OS metadata
 *.lnk
-.edge_app_profile/
 *.log
+.edge_app_profile/
 Thumbs.db

@@ -1,31 +1,27 @@
-# Rainblox — Roblox Multi-Account & Auto-Rejoin Watchdog
+# Rainblox — Pure-Rust Roblox Multi-Account & Auto-Rejoin Watchdog
 
-Windows desktop app for running multiple Roblox PC accounts simultaneously with per-instance crash/disconnect monitoring and automatic rejoin.
+Native Windows desktop application written in pure **Rust** (`eframe` / `egui` + Win32 API) for running multiple Roblox PC accounts simultaneously with isolated cookies, low memory overhead, and automatic per-window recovery.
 
 ## Features
 
-- **2-Column Drag & Drop Board (`ปิดทำงาน` | `ทำงาน`)**: Drag account cards (or click quick-move buttons) to start/stop accounts cleanly. Closing an account disables Auto-Rejoin for it so it stays closed.
-- **Multi-Instance Unlock**: Holds `ROBLOX_singletonEvent` so multiple `RobloxPlayerBeta.exe` windows can run side by side.
-- **Quick Login & Encrypted Storage**: Add accounts with a 6-character Roblox Quick Login code or `.ROBLOSECURITY` cookie. Cookies are encrypted locally using **Windows DPAPI** (`accounts.json`, ignored by Git).
-- **Isolated Per-PID Watchdog**: Matches each account to its own PID and Roblox Player log (`websiteBTId` and `Engine => Native` `rbxuid`), relaunching only the disconnected/crashed window without touching healthy ones.
-- **Window Tiling & Target Override**: Tile visible Roblox windows in a balanced grid and launch selected accounts into a custom Place ID, URL, or Private Server.
+- **Pure-Rust Native UI (`egui` / `eframe`)**: Compiles into a single standalone `.exe` (~6.4 MB) with no Python runtime or browser WebView required.
+- **2-Column Drag & Drop Split Board (`ปิดทำงาน` | `ทำงาน`)**: Drag account cards natively across lanes or click quick-move buttons. Stopping an account disables Auto-Rejoin for it so it stays closed.
+- **Per-Account Games & Auto-Rejoin Policies**: Independent Game Presets Library + Roblox API lookup, per-account `join_mode` (`auto` / `public` / `private` / `job` + `job_id`), timing overrides, `max_retries` auto-pause, `periodic_restart_min`, and `group_tag` filtering.
+- **Shared Cookie Isolation & Error 273/276 Fast-Recovery**: Automatically clears `%LOCALAPPDATA%\Roblox\LocalStorage\RobloxCookies.dat` before `roblox-player:` launches and upon multi-account `IN_GAME` to prevent cross-account bleed, plus 3-second fast relaunch on `273`/`276` ("another device") conflicts.
+- **Setup Wizard, Themes & Multi-Monitor Tiling**: 3-step Setup Wizard, Thai/English i18n, 3 view densities (`card` / `compact` / `list`), 5 accent themes, multi-monitor `grid` or `custom_size` window tiling, Discord Webhook alerts, and Config Export/Import (excludes cookies).
+- **Windows DPAPI Encrypted Cookie Storage**: Uses native `CryptProtectData` / `CryptUnprotectData` (`accounts.json`, ignored by Git).
 
-## Quick Start
-
-1. Double-click `Start_AutoRejoin.bat` (or `Start_AutoRejoin_Admin.bat` if Roblox runs as Administrator).
-2. Click **`+ เพิ่มบัญชี`** and sign in with **Quick Login (6-digit code)** or paste a cookie.
-3. Drag accounts you want active to **`ทำงาน`** and enable **`Auto-Rejoin`**.
-
-## CLI Modes
-
-- `python app.py` — Launch desktop app (Microsoft Edge `--app` window)
-- `python app.py --tk` — Launch legacy Tkinter GUI
-- `python app.py --headless` — Run console watchdog without GUI
-- `python app.py --check-once` — Print read-only JSON status snapshot
-
-## Tests
+## Build & Run
 
 ```powershell
-python -m unittest test_watchdog.py -v
-python test_ui_e2e.py
+# Run unit & integration tests
+cargo test --offline
+
+# Build release executable
+cargo build --release --offline
+
+# Print read-only JSON status snapshot
+.\target\release\rainblox.exe --check-once
 ```
+
+Double-click `Start_AutoRejoin.bat` (or `Start_AutoRejoin_Admin.bat` if Roblox runs as Administrator) to launch the app.
