@@ -1,0 +1,77 @@
+name: Release Rainblox
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0)"
+        required: false
+        default: "v2.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run integration tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item -Force "target/release/rainblox.exe" "dist/rainblox.exe"
+          Copy-Item -Force "target/release/rainblox.exe" "stage/rainblox.exe"
+          Copy-Item -Force "Start_AutoRejoin.bat" "stage/Start_AutoRejoin.bat"
+          Copy-Item -Force "Start_AutoRejoin_Admin.bat" "stage/Start_AutoRejoin_Admin.bat"
+          Copy-Item -Force "auto_reconnect.lua" "stage/auto_reconnect.lua"
+          Copy-Item -Force "README.md" "stage/README.md"
+          Compress-Archive -Path "stage/*" -DestinationPath "dist/Rainblox-windows-x64.zip" -Force
+          Get-FileHash -Algorithm SHA256 "dist/rainblox.exe", "dist/Rainblox-windows-x64.zip" |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content -Path "dist/SHA256SUMS.txt" -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          name: Rainblox ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Rainblox — Pure-Rust Multi-Account & Auto-Rejoin
+
+            ### ดาวน์โหลดและเปิดใช้งานทันที (Windows 10/11 64-bit)
+            - **ไฟล์เดียวจบ:** ดาวน์โหลด `rainblox.exe` แล้วดับเบิลคลิกเปิดได้เลย (ไม่ต้องลง Python หรือ WebView2)
+            - **แพ็กเกจเต็ม:** ดาวน์โหลด `Rainblox-windows-x64.zip` (มี `rainblox.exe`, `Start_AutoRejoin.bat`, `Start_AutoRejoin_Admin.bat`, `auto_reconnect.lua`)
+            - **ติดตั้งใน 1 คำสั่ง (PowerShell):**
+              ```powershell
+              irm https://raw.githubusercontent.com/Raririn01/Rainblox/main/install.ps1 | iex
+              ```
+
+            ### ฟีเจอร์หลัก
+            - Pure-Rust (`egui` / `eframe`) สไตล์ Obsidian Minimal กิน RAM ต่ำ
+            - ลากการ์ดเปิด/ปิดแยกฝั่ง, ตั้งเกม/โหมดเข้าห้อง/Cooldown แยกต่อไอดี, Quick Login (6 หลัก) และเก็บ Cookie ด้วย Windows DPAPI
+            - จับคู่ PID↔Log แบบ Global Closest-Pair, กวาดปิดจอซ้ำกัน Error 273/276, รองรับพับจอลง Taskbar และดักทาง Error โค้ดของ Roblox (`264/273/276`, `278`, `280`, `600/610`, `268/275/524/529`, `769-773`, `HTTP 429`)
+          files: |
+            dist/rainblox.exe
+            dist/Rainblox-windows-x64.zip
+            dist/SHA256SUMS.txt
