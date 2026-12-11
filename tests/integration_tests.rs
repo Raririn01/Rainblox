@@ -1057,3 +1057,258 @@ fn test_single_instance_app_guard_blocks_duplicate() {
         .expect("re-acquires cleanly after first instance drops");
     drop(g2);
 }
+
+#[test]
+fn test_potato_textures_backup_preserves_ui_and_restores_cleanly() {
+    use rainblox::win32::{
+        apply_potato_textures, is_potato_textures_active, restore_potato_textures,
+    };
+
+    let dir = TempDir::new("rbx_potato_tex");
+    let ver_dir = dir.path.join("version-potato");
+    let exe = ver_dir.join("RobloxPlayerBeta.exe");
+    let tex_dir = ver_dir.join("PlatformContent").join("pc").join("textures");
+    fs::create_dir_all(tex_dir.join("plastic")).unwrap();
+    fs::create_dir_all(tex_dir.join("water")).unwrap();
+    fs::create_dir_all(tex_dir.join("sky")).unwrap();
+    fs::create_dir_all(tex_dir.join("ui")).unwrap();
+    fs::write(&exe, b"stub").unwrap();
+    fs::write(tex_dir.join("plastic").join("tile.dds"), b"p").unwrap();
+    fs::write(tex_dir.join("water").join("w.dds"), b"w").unwrap();
+    fs::write(tex_dir.join("sky").join("s.dds"), b"s").unwrap();
+    fs::write(tex_dir.join("ui").join("btn.png"), b"u").unwrap();
+    fs::write(tex_dir.join("studs.dds"), b"st").unwrap();
+
+    assert!(!is_potato_textures_active(Some(&exe)));
+    let rep = apply_potato_textures(Some(&exe)).unwrap();
+    assert_eq!(rep.moved_entries, 4);
+    assert_eq!(rep.skipped_locked, 0);
+    assert!(is_potato_textures_active(Some(&exe)));
+    assert!(tex_dir.join("ui").join("btn.png").is_file());
+    assert!(!tex_dir.join("plastic").exists());
+    assert!(!tex_dir.join("studs.dds").exists());
+
+    let restored = restore_potato_textures(Some(&exe)).unwrap();
+    assert_eq!(restored, 4);
+    assert!(!is_potato_textures_active(Some(&exe)));
+    assert!(tex_dir.join("plastic").join("tile.dds").is_file());
+    assert!(tex_dir.join("studs.dds").is_file());
+}
+
+#[test]
+fn test_global_basic_settings_xml_potato_and_restore() {
+    use rainblox::win32::{
+        apply_roblox_global_basic_settings, restore_roblox_global_basic_settings,
+    };
+
+    let dir = TempDir::new("rbx_xml");
+    let xml_path = dir.path.join("GlobalBasicSettings_13.xml");
+    let sample = "<roblox><Item class=\"UserGameSettings\"><Properties>\n\
+                  <int name=\"GraphicsQualityLevel\">5</int>\n\
+                  <token name=\"SavedQualityLevel\">0</token>\n\
+                  <bool name=\"Fullscreen\">true</bool>\n\
+                  <float name=\"MasterVolume\">1</float>\n\
+                  </Properties></Item></roblox>";
+    fs::write(&xml_path, sample).unwrap();
+
+    apply_roblox_global_basic_settings(true, true, Some(&xml_path)).unwrap();
+    let updated = fs::read_to_string(&xml_path).unwrap();
+    assert!(updated.contains("<int name=\"GraphicsQualityLevel\">1</int>"));
+    assert!(updated.contains("<token name=\"SavedQualityLevel\">1</token>"));
+    assert!(updated.contains("<bool name=\"Fullscreen\">false</bool>"));
+    assert!(updated.contains("<float name=\"MasterVolume\">0</float>"));
+
+    restore_roblox_global_basic_settings(Some(&xml_path)).unwrap();
+    let restored = fs::read_to_string(&xml_path).unwrap();
+    assert!(restored.contains("<token name=\"SavedQualityLevel\">0</token>"));
+    assert!(restored.contains("<float name=\"MasterVolume\">0.5</float>"));
+}
+
+#[test]
+fn test_client_app_settings_potato_fflags_extended() {
+    use rainblox::win32::apply_roblox_client_settings;
+
+    let dir = TempDir::new("rbx_potato_fflags");
+    let ver_dir = dir.path.join("version-potato2");
+    let exe = ver_dir.join("RobloxPlayerBeta.exe");
+    let cs_dir = ver_dir.join("ClientSettings");
+    fs::create_dir_all(&cs_dir).unwrap();
+    fs::write(&exe, b"stub").unwrap();
+    let json_path = cs_dir.join("ClientAppSettings.json");
+    fs::write(&json_path, r#"{"FFlagCustomUserKey": "keep"}"#).unwrap();
+
+    apply_roblox_client_settings(15, true, Some(&exe)).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(parsed["FFlagCustomUserKey"], "keep");
+    assert_eq!(parsed["DFIntTaskSchedulerTargetFps"], 15);
+    assert_eq!(parsed["DFFlagDebugRenderForceTechnologyVoxel"], true);
+    assert_eq!(parsed["FIntFRMMinGrassDistance"], 0);
+    assert_eq!(parsed["DFIntCSGLevelOfDetailSwitchingDistance"], 0);
+    assert_eq!(parsed["FFlagDebugSkyGray"], true);
+
+    apply_roblox_client_settings(0, false, Some(&exe)).unwrap();
+    let cleared: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(cleared["FFlagCustomUserKey"], "keep");
+    assert!(cleared.get("DFFlagDebugRenderForceTechnologyVoxel").is_none());
+    assert!(cleared.get("FFlagDebugSkyGray").is_none());
+}
+
+struct PotatoHooks {
+    clock: Mutex<f64>,
+    pid_ctime: f64,
+    live_pids: Mutex<Vec<u32>>,
+    eco_calls: Mutex<Vec<(Vec<u32>, String)>>,
+    trim_calls: Mutex<Vec<Vec<u32>>>,
+    tex_calls: Mutex<usize>,
+}
+
+impl WatchdogHooks for PotatoHooks {
+    fn get_pids(&self) -> Vec<u32> {
+        self.live_pids.lock().unwrap().clone()
+    }
+    fn get_visible_pids(&self, candidate_pids: &[u32]) -> Vec<u32> {
+        candidate_pids.to_vec()
+    }
+    fn get_pid_ctime(&self, _pid: u32) -> Option<f64> {
+        Some(self.pid_ctime)
+    }
+    fn kill_pid(&self, pid: u32) -> Result<(), String> {
+        self.live_pids.lock().unwrap().retain(|&p| p != pid);
+        Ok(())
+    }
+    fn launch_protocol(&self, _uri: &str) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+    fn check_internet(&self) -> bool {
+        true
+    }
+    fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError> {
+        Ok(format!("TKT_{cookie}"))
+    }
+    fn resolve_share_link(&self, _cookie: &str, _code: str_ref) -> (String, String) {
+        (String::new(), String::new())
+    }
+    fn apply_eco_cpu(&self, pids: &[u32], mode: &str) -> usize {
+        let len = pids.len();
+        self.eco_calls
+            .lock()
+            .unwrap()
+            .push((pids.to_vec(), mode.to_string()));
+        len
+    }
+    fn trim_memory(&self, pids: &[u32]) -> rainblox::win32::RamTrimReport {
+        self.trim_calls.lock().unwrap().push(pids.to_vec());
+        rainblox::win32::RamTrimReport {
+            trimmed_count: pids.len(),
+            before_mb: 600,
+            after_mb: 420,
+            freed_mb: 180,
+        }
+    }
+    fn ensure_potato_textures(&self) -> Result<usize, String> {
+        *self.tex_calls.lock().unwrap() += 1;
+        Ok(4)
+    }
+    fn tile_windows(
+        &self,
+        _pids: &[u32],
+        _titles: &HashMap<u32, String>,
+        _pid_slots: &HashMap<u32, usize>,
+        _monitor_index: usize,
+        _mode: &str,
+        _width: i32,
+        _height: i32,
+        _gap_px: i32,
+    ) -> usize {
+        0
+    }
+    fn send_webhook(&self, _url: &str, _title: &str, _desc: &str, _color: u32) {}
+    fn clear_cookies(&self) -> bool {
+        true
+    }
+    fn clock_mono(&self) -> f64 {
+        *self.clock.lock().unwrap()
+    }
+    fn wall_clock(&self) -> f64 {
+        1_700_000_200.0 + *self.clock.lock().unwrap()
+    }
+    fn sleep(&self, _secs: f64) {}
+    fn player_exe(&self) -> String {
+        r"C:\Roblox\version-potato-v1\RobloxPlayerBeta.exe".to_string()
+    }
+}
+
+#[test]
+fn test_watchdog_auto_applies_eco_cpu_and_periodic_ram_trim() {
+    let dir = TempDir::new("rbx_potato_wd");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("0.750.0_20261211T150000Z_Player_8101_last.log"),
+        "[FLog::Output] ! Joining game 'g' place 8304191830 at 1.2.3.4\n\
+         [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:8304191830, userid:888999, universeid:3183403065\n\
+         [DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n",
+    )
+    .unwrap();
+
+    let ts_live = chrono::NaiveDateTime::parse_from_str("20261211T150000", "%Y%m%dT%H%M%S")
+        .unwrap()
+        .and_utc()
+        .timestamp() as f64;
+    let hooks = Arc::new(PotatoHooks {
+        clock: Mutex::new(10.0),
+        pid_ctime: ts_live,
+        live_pids: Mutex::new(vec![8101]),
+        eco_calls: Mutex::new(Vec::new()),
+        trim_calls: Mutex::new(Vec::new()),
+        tex_calls: Mutex::new(0),
+    });
+
+    let acc = AccountProfile {
+        account_id: "pot1".to_string(),
+        username: "PotatoUser".to_string(),
+        user_id: "888999".to_string(),
+        encrypted_cookie: "e1".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.potato_textures = true;
+    cfg.eco_cpu_mode = "eco".to_string();
+    cfg.ram_trim_enabled = true;
+    cfg.ram_trim_interval_sec = 30;
+
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![format!(
+        "Local\\RbxTest_{}",
+        uuid::Uuid::new_v4().simple()
+    )])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        vec![acc],
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir),
+        0.0,
+    );
+
+    let _ = engine.step();
+    assert_eq!(*hooks.tex_calls.lock().unwrap(), 1);
+    assert_eq!(hooks.eco_calls.lock().unwrap().len(), 1);
+    assert_eq!(hooks.eco_calls.lock().unwrap()[0], (vec![8101], "eco".to_string()));
+    assert!(hooks.trim_calls.lock().unwrap().is_empty());
+
+    *hooks.clock.lock().unwrap() = 20.0;
+    let _ = engine.step();
+    assert_eq!(*hooks.tex_calls.lock().unwrap(), 1);
+    assert_eq!(hooks.eco_calls.lock().unwrap().len(), 1);
+    assert!(hooks.trim_calls.lock().unwrap().is_empty());
+
+    *hooks.clock.lock().unwrap() = 45.0;
+    let _ = engine.step();
+    assert_eq!(hooks.trim_calls.lock().unwrap().len(), 1);
+    assert_eq!(hooks.trim_calls.lock().unwrap()[0], vec![8101]);
+    guard.release();
+}

@@ -20,10 +20,11 @@ use crate::log_parser::{
 };
 use crate::roblox_api::{send_discord_webhook, RobloxApiError, RobloxAuthClient};
 use crate::win32::{
-    arrange_roblox_windows, check_internet, clear_roblox_shared_cookies, default_log_dir,
-    find_roblox_player_exe, focus_roblox_pid, get_process_creation_time, get_roblox_pids,
+    apply_eco_cpu_to_pids, apply_potato_textures, arrange_roblox_windows, check_internet,
+    clear_roblox_shared_cookies, default_log_dir, find_roblox_player_exe, focus_roblox_pid,
+    get_process_creation_time, get_roblox_pids, get_roblox_ram_usage_mb,
     get_visible_roblox_window_pids, is_admin, is_roblox_pid_hung, kill_roblox_pid,
-    launch_roblox_protocol, MultiInstanceGuard,
+    launch_roblox_protocol, trim_roblox_memory, MultiInstanceGuard, RamTrimReport,
 };
 
 pub trait WatchdogHooks: Send + Sync {
@@ -40,6 +41,15 @@ pub trait WatchdogHooks: Send + Sync {
     }
     fn focus_pid(&self, _pid: u32) -> bool {
         false
+    }
+    fn apply_eco_cpu(&self, _pids: &[u32], _mode: &str) -> usize {
+        0
+    }
+    fn trim_memory(&self, _pids: &[u32]) -> RamTrimReport {
+        RamTrimReport::default()
+    }
+    fn ensure_potato_textures(&self) -> Result<usize, String> {
+        Ok(0)
     }
     fn tile_windows(
         &self,
@@ -104,6 +114,15 @@ impl WatchdogHooks for LiveWatchdogHooks {
     }
     fn focus_pid(&self, pid: u32) -> bool {
         focus_roblox_pid(pid)
+    }
+    fn apply_eco_cpu(&self, pids: &[u32], mode: &str) -> usize {
+        apply_eco_cpu_to_pids(pids, mode)
+    }
+    fn trim_memory(&self, pids: &[u32]) -> RamTrimReport {
+        trim_roblox_memory(pids)
+    }
+    fn ensure_potato_textures(&self) -> Result<usize, String> {
+        apply_potato_textures(None).map(|r| r.moved_entries)
     }
     fn tile_windows(
         &self,
@@ -285,6 +304,10 @@ pub struct WatchdogEngine {
     last_any_launch_at: Option<f64>,
     last_pids: Vec<u32>,
     last_visible_pids: Vec<u32>,
+    eco_applied_pids: HashSet<u32>,
+    last_eco_mode: String,
+    last_ram_trim_at: Option<f64>,
+    last_potato_exe_checked: String,
 }
 
 impl WatchdogEngine {
@@ -302,6 +325,7 @@ impl WatchdogEngine {
             .into_iter()
             .map(|p| AccountSlot::new(p, now))
             .collect();
+        let eco_mode_init = config.eco_cpu_mode.clone();
         Self {
             config,
             hooks,
@@ -316,6 +340,10 @@ impl WatchdogEngine {
             last_any_launch_at: None,
             last_pids: Vec::new(),
             last_visible_pids: Vec::new(),
+            eco_applied_pids: HashSet::new(),
+            last_eco_mode: eco_mode_init,
+            last_ram_trim_at: None,
+            last_potato_exe_checked: String::new(),
         }
     }
 
@@ -341,6 +369,12 @@ impl WatchdogEngine {
     }
 
     pub fn update_config(&mut self, cfg: AppConfig) {
+        if cfg.eco_cpu_mode != self.last_eco_mode {
+            self.eco_applied_pids.clear();
+        }
+        if !cfg.potato_textures {
+            self.last_potato_exe_checked.clear();
+        }
         self.config = cfg;
     }
 
@@ -1269,6 +1303,66 @@ impl WatchdogEngine {
         let log_metas = list_roblox_player_logs(&self.log_dir, 40);
         self.reconcile_bindings(&live_pids, &log_metas, now);
 
+        if self.config.potato_textures {
+            let exe = self.hooks.player_exe();
+            if !exe.is_empty() && exe != self.last_potato_exe_checked {
+                self.last_potato_exe_checked = exe;
+                if let Ok(moved) = self.hooks.ensure_potato_textures() {
+                    if moved > 0 {
+                        self.emit_log(&format!(
+                            "Potato Textures: auto-applied to new Roblox version ({moved} entries)."
+                        ));
+                    }
+                }
+            }
+        }
+
+        let live_pid_set: HashSet<u32> = live_pids.iter().copied().collect();
+        self.eco_applied_pids.retain(|p| live_pid_set.contains(p));
+        let eco_mode = self.config.eco_cpu_mode.clone();
+        if eco_mode != self.last_eco_mode {
+            self.eco_applied_pids.clear();
+            self.last_eco_mode = eco_mode.clone();
+        }
+        if eco_mode != "off" && !live_pids.is_empty() {
+            let pending: Vec<u32> = live_pids
+                .iter()
+                .copied()
+                .filter(|p| !self.eco_applied_pids.contains(p))
+                .collect();
+            if !pending.is_empty() {
+                let updated = self.hooks.apply_eco_cpu(&pending, &eco_mode);
+                for p in pending {
+                    self.eco_applied_pids.insert(p);
+                }
+                if updated > 0 {
+                    self.emit_log(&format!(
+                        "Applied CPU mode '{eco_mode}' to {updated} Roblox process(es)."
+                    ));
+                }
+            }
+        }
+
+        if self.config.ram_trim_enabled && !live_pids.is_empty() {
+            let interval = (self.config.ram_trim_interval_sec as f64).max(15.0);
+            match self.last_ram_trim_at {
+                None => {
+                    self.last_ram_trim_at = Some(now);
+                }
+                Some(prev) if (now - prev) >= interval => {
+                    self.last_ram_trim_at = Some(now);
+                    let rep = self.hooks.trim_memory(&live_pids);
+                    if rep.freed_mb > 0 {
+                        self.emit_log(&format!(
+                            "RAM Trimmer: freed {} MB across {} process(es) ({} MB -> {} MB).",
+                            rep.freed_mb, rep.trimmed_count, rep.before_mb, rep.after_mb
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         for slot in &mut self.slots {
             if !slot.profile.enabled {
                 if !slot.fatal_paused {
@@ -1319,6 +1413,66 @@ impl WatchdogEngine {
 
         let log_metas = list_roblox_player_logs(&self.log_dir, 40);
         self.reconcile_bindings(&live_pids, &log_metas, now);
+
+        if self.config.potato_textures {
+            let exe = self.hooks.player_exe();
+            if !exe.is_empty() && exe != self.last_potato_exe_checked {
+                self.last_potato_exe_checked = exe;
+                if let Ok(moved) = self.hooks.ensure_potato_textures() {
+                    if moved > 0 {
+                        self.emit_log(&format!(
+                            "Potato Textures: auto-applied to new Roblox version ({moved} entries)."
+                        ));
+                    }
+                }
+            }
+        }
+
+        let live_pid_set: HashSet<u32> = live_pids.iter().copied().collect();
+        self.eco_applied_pids.retain(|p| live_pid_set.contains(p));
+        let eco_mode = self.config.eco_cpu_mode.clone();
+        if eco_mode != self.last_eco_mode {
+            self.eco_applied_pids.clear();
+            self.last_eco_mode = eco_mode.clone();
+        }
+        if eco_mode != "off" && !live_pids.is_empty() {
+            let pending: Vec<u32> = live_pids
+                .iter()
+                .copied()
+                .filter(|p| !self.eco_applied_pids.contains(p))
+                .collect();
+            if !pending.is_empty() {
+                let updated = self.hooks.apply_eco_cpu(&pending, &eco_mode);
+                for p in pending {
+                    self.eco_applied_pids.insert(p);
+                }
+                if updated > 0 {
+                    self.emit_log(&format!(
+                        "Applied CPU mode '{eco_mode}' to {updated} Roblox process(es)."
+                    ));
+                }
+            }
+        }
+
+        if self.config.ram_trim_enabled && !live_pids.is_empty() {
+            let interval = (self.config.ram_trim_interval_sec as f64).max(15.0);
+            match self.last_ram_trim_at {
+                None => {
+                    self.last_ram_trim_at = Some(now);
+                }
+                Some(prev) if (now - prev) >= interval => {
+                    self.last_ram_trim_at = Some(now);
+                    let rep = self.hooks.trim_memory(&live_pids);
+                    if rep.freed_mb > 0 {
+                        self.emit_log(&format!(
+                            "RAM Trimmer: freed {} MB across {} process(es) ({} MB -> {} MB).",
+                            rep.freed_mb, rep.trimmed_count, rep.before_mb, rep.after_mb
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let tray_grace = self.config.tray_grace_sec as f64;
         let load_timeout = self.config.load_timeout_sec as f64;
@@ -2152,5 +2306,42 @@ impl WatchdogController {
             results.len()
         ));
         results
+    }
+
+    pub fn apply_eco_cpu_now(&self, mode: &str) -> usize {
+        let pids = {
+            let eng = self.engine.lock().expect("engine mutex");
+            eng.hooks.get_pids()
+        };
+        let count = {
+            let eng = self.engine.lock().expect("engine mutex");
+            eng.hooks.apply_eco_cpu(&pids, mode)
+        };
+        self.append_log(&format!(
+            "Applied CPU mode '{mode}' to {count} live Roblox process(es)."
+        ));
+        count
+    }
+
+    pub fn trim_roblox_memory_now(&self) -> RamTrimReport {
+        let pids = {
+            let eng = self.engine.lock().expect("engine mutex");
+            eng.hooks.get_pids()
+        };
+        let rep = {
+            let eng = self.engine.lock().expect("engine mutex");
+            eng.hooks.trim_memory(&pids)
+        };
+        self.append_log(&format!(
+            "RAM Trimmer: trimmed {} process(es), freed {} MB ({} MB -> {} MB).",
+            rep.trimmed_count, rep.freed_mb, rep.before_mb, rep.after_mb
+        ));
+        rep
+    }
+
+    pub fn live_roblox_ram_summary(&self) -> (usize, u64) {
+        let pids = get_roblox_pids();
+        let mb = get_roblox_ram_usage_mb(&pids);
+        (pids.len(), mb)
     }
 }

@@ -24,9 +24,16 @@ use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::ProcessStatus::{
+    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetProcessTimes, OpenProcess, ReleaseMutex, TerminateProcess, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    CreateMutexW, GetProcessTimes, OpenProcess, ProcessPowerThrottling, ReleaseMutex,
+    SetPriorityClass, SetProcessInformation, TerminateProcess, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -870,13 +877,25 @@ pub fn focus_roblox_pid(pid: u32) -> bool {
     true
 }
 
-const LOW_GRAPHICS_MANAGED_KEYS: &[&str] = &[
-    "DFIntTextureQualityOverride",
-    "DFFlagTextureQualityOverrideEnabled",
-    "FIntRenderShadowIntensity",
-    "FFlagGlobalIlluminationV2",
-    "FFlagDisablePostFx",
-    "DFIntDebugFRMQualityLevelOverride",
+const LOW_GRAPHICS_BOOL_FLAGS: &[(&str, bool)] = &[
+    ("DFFlagTextureQualityOverrideEnabled", true),
+    ("FFlagGlobalIlluminationV2", false),
+    ("FFlagDisablePostFx", true),
+    ("DFFlagDebugRenderForceTechnologyVoxel", true),
+    ("FFlagDebugSkyGray", true),
+];
+
+const LOW_GRAPHICS_INT_FLAGS: &[(&str, i64)] = &[
+    ("DFIntTextureQualityOverride", 0),
+    ("FIntRenderShadowIntensity", 0),
+    ("DFIntDebugFRMQualityLevelOverride", 1),
+    ("FIntFRMMinGrassDistance", 0),
+    ("FIntFRMMaxGrassDistance", 0),
+    ("FIntRenderGrassDetailStrands", 0),
+    ("DFIntCSGLevelOfDetailSwitchingDistance", 0),
+    ("DFIntCSGLevelOfDetailSwitchingDistanceL12", 0),
+    ("DFIntCSGLevelOfDetailSwitchingDistanceL23", 0),
+    ("DFIntCSGLevelOfDetailSwitchingDistanceL34", 0),
 ];
 
 pub fn apply_roblox_client_settings(
@@ -916,33 +935,21 @@ pub fn apply_roblox_client_settings(
     }
 
     if low_graphics {
-        map.insert(
-            "DFIntTextureQualityOverride".to_string(),
-            serde_json::Value::Number(0.into()),
-        );
-        map.insert(
-            "DFFlagTextureQualityOverrideEnabled".to_string(),
-            serde_json::Value::Bool(true),
-        );
-        map.insert(
-            "FIntRenderShadowIntensity".to_string(),
-            serde_json::Value::Number(0.into()),
-        );
-        map.insert(
-            "FFlagGlobalIlluminationV2".to_string(),
-            serde_json::Value::Bool(false),
-        );
-        map.insert(
-            "FFlagDisablePostFx".to_string(),
-            serde_json::Value::Bool(true),
-        );
-        map.insert(
-            "DFIntDebugFRMQualityLevelOverride".to_string(),
-            serde_json::Value::Number(1.into()),
-        );
+        for &(key, val) in LOW_GRAPHICS_BOOL_FLAGS {
+            map.insert(key.to_string(), serde_json::Value::Bool(val));
+        }
+        for &(key, val) in LOW_GRAPHICS_INT_FLAGS {
+            map.insert(
+                key.to_string(),
+                serde_json::Value::Number(serde_json::Number::from(val)),
+            );
+        }
     } else {
-        for key in LOW_GRAPHICS_MANAGED_KEYS {
-            map.remove(*key);
+        for &(key, _) in LOW_GRAPHICS_BOOL_FLAGS {
+            map.remove(key);
+        }
+        for &(key, _) in LOW_GRAPHICS_INT_FLAGS {
+            map.remove(key);
         }
     }
 
@@ -951,6 +958,314 @@ pub fn apply_roblox_client_settings(
     fs::write(&settings_path, format!("{payload}\n"))
         .map_err(|e| format!("Failed writing {}: {e}", settings_path.display()))?;
     Ok(settings_path)
+}
+
+pub fn default_global_basic_settings_path() -> PathBuf {
+    let local = env::var("LOCALAPPDATA").unwrap_or_else(|_| {
+        env::var("USERPROFILE")
+            .map(|u| format!("{u}\\AppData\\Local"))
+            .unwrap_or_else(|_| ".".to_string())
+    });
+    PathBuf::from(local)
+        .join("Roblox")
+        .join("GlobalBasicSettings_13.xml")
+}
+
+fn replace_xml_setting(xml: &str, tag: &str, name: &str, new_val: &str) -> String {
+    let pattern = format!(
+        r#"(?s)(<{}\s+name="{}">)[^<]*(</{}>)"#,
+        regex::escape(tag),
+        regex::escape(name),
+        regex::escape(tag)
+    );
+    let Ok(re) = Regex::new(&pattern) else {
+        return xml.to_string();
+    };
+    re.replace(xml, |caps: &regex::Captures| {
+        format!("{}{new_val}{}", &caps[1], &caps[2])
+    })
+    .into_owned()
+}
+
+pub fn apply_roblox_global_basic_settings(
+    potato_graphics: bool,
+    mute_audio: bool,
+    xml_path_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = xml_path_override
+        .map(PathBuf::from)
+        .unwrap_or_else(default_global_basic_settings_path);
+    let mut xml = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+    if potato_graphics {
+        xml = replace_xml_setting(&xml, "int", "GraphicsQualityLevel", "1");
+        xml = replace_xml_setting(&xml, "token", "SavedQualityLevel", "1");
+        xml = replace_xml_setting(&xml, "bool", "Fullscreen", "false");
+    }
+    if mute_audio {
+        xml = replace_xml_setting(&xml, "float", "MasterVolume", "0");
+    }
+    fs::write(&path, xml).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+pub fn restore_roblox_global_basic_settings(
+    xml_path_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = xml_path_override
+        .map(PathBuf::from)
+        .unwrap_or_else(default_global_basic_settings_path);
+    let mut xml = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+    xml = replace_xml_setting(&xml, "token", "SavedQualityLevel", "0");
+    xml = replace_xml_setting(&xml, "int", "GraphicsQualityLevel", "3");
+    xml = replace_xml_setting(&xml, "float", "MasterVolume", "0.5");
+    fs::write(&path, xml).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PotatoTextureReport {
+    pub version_dir: PathBuf,
+    pub moved_entries: usize,
+    pub skipped_locked: usize,
+}
+
+fn resolve_textures_paths(player_exe_override: Option<&Path>) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let exe = player_exe_override
+        .map(PathBuf::from)
+        .or_else(find_roblox_player_exe)
+        .ok_or_else(|| "RobloxPlayerBeta.exe version directory not found".to_string())?;
+    let version_dir = exe
+        .parent()
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("Invalid Roblox exe path: {}", exe.display()))?;
+    let pc_dir = version_dir.join("PlatformContent").join("pc");
+    let tex_dir = pc_dir.join("textures");
+    let backup_dir = pc_dir.join("textures_rainblox_backup");
+    Ok((version_dir, tex_dir, backup_dir))
+}
+
+pub fn is_potato_textures_active(player_exe_override: Option<&Path>) -> bool {
+    let Ok((_, _, backup_dir)) = resolve_textures_paths(player_exe_override) else {
+        return false;
+    };
+    if !backup_dir.is_dir() {
+        return false;
+    }
+    fs::read_dir(backup_dir)
+        .ok()
+        .and_then(|mut rd| rd.next())
+        .is_some()
+}
+
+pub fn apply_potato_textures(
+    player_exe_override: Option<&Path>,
+) -> Result<PotatoTextureReport, String> {
+    let (version_dir, tex_dir, backup_dir) = resolve_textures_paths(player_exe_override)?;
+    if !tex_dir.is_dir() {
+        return Err(format!("Textures directory not found: {}", tex_dir.display()));
+    }
+    fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Failed creating texture backup dir: {e}"))?;
+
+    let mut moved_entries = 0usize;
+    let mut skipped_locked = 0usize;
+    let rd = fs::read_dir(&tex_dir)
+        .map_err(|e| format!("Failed reading {}: {e}", tex_dir.display()))?;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.eq_ignore_ascii_case("ui") {
+            continue;
+        }
+        let src = entry.path();
+        let dst = backup_dir.join(&name);
+        if dst.exists() {
+            continue;
+        }
+        match fs::rename(&src, &dst) {
+            Ok(()) => moved_entries += 1,
+            Err(_) => skipped_locked += 1,
+        }
+    }
+    Ok(PotatoTextureReport {
+        version_dir,
+        moved_entries,
+        skipped_locked,
+    })
+}
+
+pub fn restore_potato_textures(player_exe_override: Option<&Path>) -> Result<usize, String> {
+    let (_, tex_dir, backup_dir) = resolve_textures_paths(player_exe_override)?;
+    if !backup_dir.is_dir() {
+        return Ok(0);
+    }
+    fs::create_dir_all(&tex_dir)
+        .map_err(|e| format!("Failed creating textures dir: {e}"))?;
+    let mut restored = 0usize;
+    let rd = fs::read_dir(&backup_dir)
+        .map_err(|e| format!("Failed reading backup dir: {e}"))?;
+    for entry in rd.flatten() {
+        let src = entry.path();
+        let dst = tex_dir.join(entry.file_name());
+        if dst.exists() {
+            continue;
+        }
+        if fs::rename(&src, &dst).is_ok() {
+            restored += 1;
+        }
+    }
+    let is_empty = fs::read_dir(&backup_dir)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(false);
+    if is_empty {
+        let _ = fs::remove_dir(&backup_dir);
+    }
+    Ok(restored)
+}
+
+pub fn apply_eco_cpu_to_pids(pids: &[u32], mode: &str) -> usize {
+    let (priority_class, enable_throttle) = match mode {
+        "eco" => (IDLE_PRIORITY_CLASS, true),
+        "below_normal" => (BELOW_NORMAL_PRIORITY_CLASS, false),
+        _ => (NORMAL_PRIORITY_CLASS, false),
+    };
+
+    let mut updated = 0usize;
+    for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if h.is_null() {
+            continue;
+        }
+        let prio_ok = unsafe { SetPriorityClass(h, priority_class) != 0 };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if enable_throttle {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+        };
+        let _ = unsafe {
+            SetProcessInformation(
+                h,
+                ProcessPowerThrottling,
+                &state as *const PROCESS_POWER_THROTTLING_STATE as *const c_void,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if prio_ok {
+            updated += 1;
+        }
+    }
+    updated
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RamTrimReport {
+    pub trimmed_count: usize,
+    pub before_mb: u64,
+    pub after_mb: u64,
+    pub freed_mb: u64,
+}
+
+fn query_working_set_bytes(h: HANDLE) -> u64 {
+    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) };
+    if ok != 0 {
+        pmc.WorkingSetSize as u64
+    } else {
+        0
+    }
+}
+
+pub fn trim_roblox_memory(pids: &[u32]) -> RamTrimReport {
+    let mut trimmed_count = 0usize;
+    let mut before_bytes = 0u64;
+    let mut after_bytes = 0u64;
+
+    for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if h.is_null() {
+            continue;
+        }
+        let b = query_working_set_bytes(h);
+        let ok = unsafe { K32EmptyWorkingSet(h) != 0 };
+        let a = if ok { query_working_set_bytes(h) } else { b };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        before_bytes += b;
+        after_bytes += a;
+        if ok {
+            trimmed_count += 1;
+        }
+    }
+
+    let before_mb = before_bytes / (1024 * 1024);
+    let after_mb = after_bytes / (1024 * 1024);
+    RamTrimReport {
+        trimmed_count,
+        before_mb,
+        after_mb,
+        freed_mb: before_mb.saturating_sub(after_mb),
+    }
+}
+
+pub fn get_roblox_ram_usage_mb(pids: &[u32]) -> u64 {
+    let mut total_bytes = 0u64;
+    for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            continue;
+        }
+        total_bytes += query_working_set_bytes(h);
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+    total_bytes / (1024 * 1024)
+}
+
+pub fn open_nvidia_control_panel() -> Result<(), String> {
+    if Command::new("nvcplui.exe").spawn().is_ok() {
+        return Ok(());
+    }
+    if Command::new("explorer.exe")
+        .arg(r"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel")
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    Err("NVIDIA Control Panel not found on this system".to_string())
 }
 
 pub fn snap_zone_normalized_rects(mode: &str, count: usize) -> Vec<(f32, f32, f32, f32)> {

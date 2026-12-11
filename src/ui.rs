@@ -17,7 +17,9 @@ use crate::i18n::{status_label, tr};
 use crate::roblox_api::{GameInfo, QuickLoginSession, RobloxAuthClient, QUICK_LOGIN_CONFIRM_URL};
 use crate::watchdog::{AccountSnapshot, CookieCheckItem, MultiWatchdogSnapshot, WatchdogController};
 use crate::win32::{
-    apply_roblox_client_settings, is_admin, list_monitors, relaunch_as_admin,
+    apply_potato_textures, apply_roblox_client_settings, apply_roblox_global_basic_settings,
+    is_admin, is_potato_textures_active, list_monitors, open_nvidia_control_panel,
+    relaunch_as_admin, restore_potato_textures, restore_roblox_global_basic_settings,
     snap_zone_normalized_rects, MonitorInfo, MultiInstanceGuard,
 };
 
@@ -63,6 +65,10 @@ enum BgEvent {
     QuickLoginExchanged(Result<(AccountProfile, MultiWatchdogSnapshot), String>),
     CookieSaved(Result<(String, MultiWatchdogSnapshot), String>),
     CookiesVerified(Vec<CookieCheckItem>, MultiWatchdogSnapshot),
+    PotatoStateRefreshed {
+        tex_active: bool,
+        toast: Option<(String, bool)>,
+    },
     GameLookupResult(bool, Result<GameInfo, String>), // bool: true=wizard, false=settings preset
 }
 
@@ -201,6 +207,7 @@ pub struct RainbloxApp {
     cfg_freeze_grace: String,
     log_filter_account: String,
     batch_cookie_checking: bool,
+    potato_tex_active: bool,
 
     // Modals
     acc_modal: AccountModalState,
@@ -237,6 +244,7 @@ impl RainbloxApp {
         let cfg_freeze_grace = cfg.freeze_grace_sec.to_string();
         let dev_open_appearance =
             std::env::var("RAINBLOX_DEV_OPEN_TAB").ok().as_deref() == Some("appearance");
+        let potato_tex_active = is_potato_textures_active(None);
 
         Self {
             ctrl,
@@ -272,6 +280,7 @@ impl RainbloxApp {
             cfg_freeze_grace,
             log_filter_account: String::new(),
             batch_cookie_checking: false,
+            potato_tex_active,
             acc_modal: AccountModalState::default(),
             confirm_unlock_multi: false,
             confirm_delete_id: None,
@@ -590,6 +599,12 @@ impl RainbloxApp {
                         format!("ตรวจ Cookie แล้ว: ใช้ได้ {valid}/{total} บัญชี (หมดอายุ {auth_bad})")
                     };
                     self.push_toast(msg, auth_bad > 0);
+                }
+                BgEvent::PotatoStateRefreshed { tex_active, toast } => {
+                    self.potato_tex_active = tex_active;
+                    if let Some((msg, is_err)) = toast {
+                        self.push_toast(msg, is_err);
+                    }
                 }
             }
         }
@@ -1953,54 +1968,353 @@ impl RainbloxApp {
                     });
 
                     ui.separator();
-                    let perf_title = if crate::i18n::is_en(&self.cfg.language) {
-                        "Roblox Performance & Graphics (ClientAppSettings)"
-                    } else {
-                        "ปรับความลื่น Roblox (ล็อก FPS / ภาพต่ำสุด)"
-                    };
-                    ui.label(RichText::new(perf_title).strong());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("FPS Cap:");
-                        for (val, lbl) in [(30u32, "30"), (60, "60"), (120, "120"), (0, "Unlimited")] {
-                            if ui.selectable_label(self.cfg_draft.fps_cap == val, lbl).clicked() {
-                                self.cfg_draft.fps_cap = val;
-                            }
-                        }
-                    });
-                    ui.checkbox(
-                        &mut self.cfg_draft.low_graphics_mode,
-                        if crate::i18n::is_en(&self.cfg.language) {
-                            "Low-Graphics Mode (disable shadows, post-fx & high textures)"
-                        } else {
-                            "โหมดภาพต่ำสุดเพื่อลดแลค (ปิดเงา / ลดเท็กซ์เจอร์)"
-                        },
-                    );
-                    let apply_lbl = if crate::i18n::is_en(&self.cfg.language) {
-                        "Save & Apply FFlags to Roblox"
-                    } else {
-                        "บันทึกและเขียนค่าใส่ Roblox"
-                    };
-                    if ui.button(apply_lbl).clicked() {
-                        let fps = self.cfg_draft.fps_cap;
-                        let low = self.cfg_draft.low_graphics_mode;
-                        self.persist_config(ctx, self.cfg_draft.clone());
-                        let tx = self.tx.clone();
-                        let c = ctx.clone();
-                        thread::spawn(move || {
-                            match apply_roblox_client_settings(fps, low, None) {
-                                Ok(path) => {
-                                    let _ = tx.send(BgEvent::Toast(
-                                        format!("Updated {}", path.display()),
+                    let en = crate::i18n::is_en(&self.cfg.language);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(20, 24, 34))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 54, 70)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let p_hdr = if en {
+                                    "Potato Mode & Resource Saver"
+                                } else {
+                                    "โหมด Potato & ประหยัดทรัพยากร (CPU / GPU / RAM)"
+                                };
+                                ui.label(RichText::new(p_hdr).strong().color(Color32::WHITE));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let active_any = self.potato_tex_active
+                                        || self.cfg_draft.low_graphics_mode
+                                        || self.cfg_draft.eco_cpu_mode != "off";
+                                    if active_any {
+                                        badge(
+                                            ui,
+                                            if en { "Potato Active" } else { "Potato ทำงานอยู่" },
+                                            tint_dark(Color32::from_rgb(14, 17, 24), accent, 0.20),
+                                            accent,
+                                        );
+                                    }
+                                });
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let full_btn_lbl = if en {
+                                    "Enable Full Potato Mode (320x240 + 15FPS + Textures + Eco)"
+                                } else {
+                                    "เปิดโหมด Potato เต็มรูปแบบ (320x240 + 15FPS + ล้างภาพ + Eco)"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(full_btn_lbl).strong().color(Color32::BLACK),
+                                        )
+                                        .fill(accent)
+                                        .rounding(Rounding::same(7.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cfg_draft.window_layout_mode = "custom_size".to_string();
+                                    self.cfg_draft.window_width = 320;
+                                    self.cfg_draft.window_height = 240;
+                                    self.cfg_draft.fps_cap = 15;
+                                    self.cfg_draft.low_graphics_mode = true;
+                                    self.cfg_draft.potato_textures = true;
+                                    self.cfg_draft.potato_xml_settings = true;
+                                    self.cfg_draft.eco_cpu_mode = "eco".to_string();
+                                    self.cfg_draft.ram_trim_enabled = true;
+                                    self.persist_config(ctx, self.cfg_draft.clone());
+
+                                    let ctrl = Arc::clone(&self.ctrl);
+                                    let tx = self.tx.clone();
+                                    let c = ctx.clone();
+                                    thread::spawn(move || {
+                                        let ff_ok = apply_roblox_client_settings(15, true, None).is_ok();
+                                        let xml_ok =
+                                            apply_roblox_global_basic_settings(true, true, None).is_ok();
+                                        let tex_moved = apply_potato_textures(None)
+                                            .map(|r| r.moved_entries)
+                                            .unwrap_or(0);
+                                        let eco_n = ctrl.apply_eco_cpu_now("eco");
+                                        let trim_rep = ctrl.trim_roblox_memory_now();
+                                        let tiled = ctrl.tile_windows_now();
+                                        let tex_active = is_potato_textures_active(None);
+                                        let msg = format!(
+                                            "Full Potato applied (FFlags:{}, XML:{}, Tex:{}, Eco:{}, Freed:{}MB, Tiled:{})",
+                                            if ff_ok { "OK" } else { "Skip" },
+                                            if xml_ok { "OK" } else { "Skip" },
+                                            tex_moved,
+                                            eco_n,
+                                            trim_rep.freed_mb,
+                                            tiled
+                                        );
+                                        let _ = tx.send(BgEvent::PotatoStateRefreshed {
+                                            tex_active,
+                                            toast: Some((msg, false)),
+                                        });
+                                        c.request_repaint();
+                                    });
+                                }
+
+                                let restore_all_lbl = if en { "Restore Normal" } else { "คืนค่าปกติทั้งหมด" };
+                                if ui.button(restore_all_lbl).clicked() {
+                                    self.cfg_draft.fps_cap = 60;
+                                    self.cfg_draft.low_graphics_mode = false;
+                                    self.cfg_draft.potato_textures = false;
+                                    self.cfg_draft.potato_xml_settings = false;
+                                    self.cfg_draft.eco_cpu_mode = "off".to_string();
+                                    self.cfg_draft.ram_trim_enabled = false;
+                                    self.persist_config(ctx, self.cfg_draft.clone());
+
+                                    let ctrl = Arc::clone(&self.ctrl);
+                                    let tx = self.tx.clone();
+                                    let c = ctx.clone();
+                                    thread::spawn(move || {
+                                        let _ = apply_roblox_client_settings(60, false, None);
+                                        let _ = restore_roblox_global_basic_settings(None);
+                                        let tex_restored = restore_potato_textures(None).unwrap_or(0);
+                                        let _ = ctrl.apply_eco_cpu_now("off");
+                                        let tex_active = is_potato_textures_active(None);
+                                        let _ = tx.send(BgEvent::PotatoStateRefreshed {
+                                            tex_active,
+                                            toast: Some((
+                                                format!("Restored normal settings (Textures restored: {tex_restored})"),
+                                                false,
+                                            )),
+                                        });
+                                        c.request_repaint();
+                                    });
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("FPS Cap:");
+                                for (val, lbl) in [
+                                    (10u32, "10"),
+                                    (15, "15"),
+                                    (20, "20"),
+                                    (30, "30"),
+                                    (60, "60"),
+                                    (120, "120"),
+                                    (0, "Unlimited"),
+                                ] {
+                                    if ui.selectable_label(self.cfg_draft.fps_cap == val, lbl).clicked() {
+                                        self.cfg_draft.fps_cap = val;
+                                    }
+                                }
+                            });
+                            ui.checkbox(
+                                &mut self.cfg_draft.low_graphics_mode,
+                                if en {
+                                    "Potato FFlags (Voxel lighting, no shadows, no grass/PostFx)"
+                                } else {
+                                    "Potato FFlags (แสง Voxel, ปิดเงา, ปิดหญ้า & PostFx)"
+                                },
+                            );
+                            ui.checkbox(
+                                &mut self.cfg_draft.potato_xml_settings,
+                                if en {
+                                    "GlobalBasicSettings XML: Quality Level 1 + Mute Volume (0)"
+                                } else {
+                                    "GlobalBasicSettings XML: ภาพระดับ 1 + ปิดเสียงเกม (0)"
+                                },
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let apply_lbl = if en {
+                                    "Save & Apply FFlags + XML"
+                                } else {
+                                    "บันทึกและเขียนค่าใส่ Roblox"
+                                };
+                                if ui.button(apply_lbl).clicked() {
+                                    let fps = self.cfg_draft.fps_cap;
+                                    let low = self.cfg_draft.low_graphics_mode;
+                                    let apply_xml = self.cfg_draft.potato_xml_settings;
+                                    self.persist_config(ctx, self.cfg_draft.clone());
+                                    let tx = self.tx.clone();
+                                    let c = ctx.clone();
+                                    thread::spawn(move || {
+                                        let ff_res = apply_roblox_client_settings(fps, low, None);
+                                        let xml_note = if apply_xml {
+                                            match apply_roblox_global_basic_settings(true, true, None) {
+                                                Ok(_) => " + XML OK",
+                                                Err(_) => " + XML skipped",
+                                            }
+                                        } else {
+                                            ""
+                                        };
+                                        match ff_res {
+                                            Ok(path) => {
+                                                let _ = tx.send(BgEvent::Toast(
+                                                    format!("Updated {}{}", path.display(), xml_note),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                let _ = tx.send(BgEvent::Toast(e, true));
+                                            }
+                                        }
+                                        c.request_repaint();
+                                    });
+                                }
+                                let nv_lbl = if en {
+                                    "NVIDIA Control Panel"
+                                } else {
+                                    "ตั้งล็อก FPS ใน NVIDIA"
+                                };
+                                let nv_tip = if en {
+                                    "Open NVIDIA Control Panel -> Manage 3D Settings -> RobloxPlayerBeta.exe -> Background Application Max Frame Rate = 20 FPS"
+                                } else {
+                                    "เปิด NVIDIA Control Panel -> Manage 3D Settings -> Program Settings (RobloxPlayerBeta.exe) -> ตั้ง Background Application Max Frame Rate = 20 FPS เพื่อบังคับระดับไดรเวอร์ 100%"
+                                };
+                                if ui.button(nv_lbl).on_hover_text(nv_tip).clicked() {
+                                    if let Err(e) = open_nvidia_control_panel() {
+                                        self.push_toast(e, true);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Potato Textures (PlatformContent\\pc\\textures)").size(12.0).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if self.potato_tex_active {
+                                        badge(
+                                            ui,
+                                            if en { "Moved" } else { "ย้ายแล้ว" },
+                                            tint_dark(Color32::from_rgb(14, 17, 24), accent, 0.18),
+                                            accent,
+                                        );
+                                    } else {
+                                        badge(
+                                            ui,
+                                            if en { "Original" } else { "เดิม" },
+                                            Color32::from_rgb(30, 35, 46),
+                                            Color32::LIGHT_GRAY,
+                                        );
+                                    }
+                                });
+                            });
+                            ui.checkbox(
+                                &mut self.cfg_draft.potato_textures,
+                                if en {
+                                    "Auto re-apply Potato Textures after Roblox updates"
+                                } else {
+                                    "เปิด Potato Textures อัตโนมัติเมื่อ Roblox อัปเดตเวอร์ชันใหม่"
+                                },
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(if en { "Apply Potato Textures" } else { "ใช้ Potato Textures" })
+                                    .clicked()
+                                {
+                                    self.cfg_draft.potato_textures = true;
+                                    self.persist_config(ctx, self.cfg_draft.clone());
+                                    let tx = self.tx.clone();
+                                    let c = ctx.clone();
+                                    thread::spawn(move || {
+                                        let toast = match apply_potato_textures(None) {
+                                            Ok(rep) => (
+                                                format!(
+                                                    "Potato Textures: moved {} entries (skipped locked: {})",
+                                                    rep.moved_entries, rep.skipped_locked
+                                                ),
+                                                false,
+                                            ),
+                                            Err(e) => (e, true),
+                                        };
+                                        let _ = tx.send(BgEvent::PotatoStateRefreshed {
+                                            tex_active: is_potato_textures_active(None),
+                                            toast: Some(toast),
+                                        });
+                                        c.request_repaint();
+                                    });
+                                }
+                                if ui
+                                    .button(if en { "Restore Textures" } else { "คืนค่า Textures เดิม" })
+                                    .clicked()
+                                {
+                                    self.cfg_draft.potato_textures = false;
+                                    self.persist_config(ctx, self.cfg_draft.clone());
+                                    let tx = self.tx.clone();
+                                    let c = ctx.clone();
+                                    thread::spawn(move || {
+                                        let toast = match restore_potato_textures(None) {
+                                            Ok(n) => (format!("Restored {n} texture entries"), false),
+                                            Err(e) => (e, true),
+                                        };
+                                        let _ = tx.send(BgEvent::PotatoStateRefreshed {
+                                            tex_active: is_potato_textures_active(None),
+                                            toast: Some(toast),
+                                        });
+                                        c.request_repaint();
+                                    });
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(if en { "CPU Mode:" } else { "โหมดประหยัด CPU:" });
+                                for (mode_id, lbl) in [
+                                    ("off", "Normal"),
+                                    ("below_normal", "Below Normal"),
+                                    ("eco", "Eco Mode (Win11)"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.cfg_draft.eco_cpu_mode == mode_id, lbl)
+                                        .clicked()
+                                    {
+                                        self.cfg_draft.eco_cpu_mode = mode_id.to_string();
+                                        self.persist_config(ctx, self.cfg_draft.clone());
+                                    }
+                                }
+                                if ui
+                                    .small_button(if en { "Apply to Open PIDs" } else { "ใช้กับจอที่เปิดอยู่" })
+                                    .clicked()
+                                {
+                                    let mode = self.cfg_draft.eco_cpu_mode.clone();
+                                    let n = self.ctrl.apply_eco_cpu_now(&mode);
+                                    self.push_toast(
+                                        format!("Applied CPU mode '{mode}' to {n} Roblox process(es)"),
                                         false,
-                                    ));
+                                    );
                                 }
-                                Err(e) => {
-                                    let _ = tx.send(BgEvent::Toast(e, true));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut self.cfg_draft.ram_trim_enabled,
+                                    if en { "Auto Trim RAM every" } else { "คืน RAM อัตโนมัติทุก" },
+                                );
+                                let mut iv = self.cfg_draft.ram_trim_interval_sec as i32;
+                                if ui
+                                    .add(egui::DragValue::new(&mut iv).range(15..=600).suffix(" s"))
+                                    .changed()
+                                {
+                                    self.cfg_draft.ram_trim_interval_sec = iv.clamp(15, 600) as u64;
                                 }
-                            }
-                            c.request_repaint();
+                                if ui
+                                    .small_button(if en { "Trim RAM Now" } else { "ล้าง RAM Roblox ทันที" })
+                                    .clicked()
+                                {
+                                    let ctrl = Arc::clone(&self.ctrl);
+                                    let tx = self.tx.clone();
+                                    let c = ctx.clone();
+                                    thread::spawn(move || {
+                                        let rep = ctrl.trim_roblox_memory_now();
+                                        let msg = format!(
+                                            "Trimmed {} process(es): freed {} MB ({} MB -> {} MB)",
+                                            rep.trimmed_count, rep.freed_mb, rep.before_mb, rep.after_mb
+                                        );
+                                        let _ = tx.send(BgEvent::Toast(msg, false));
+                                        c.request_repaint();
+                                    });
+                                }
+                            });
                         });
-                    }
 
                     ui.separator();
                     ui.label(RichText::new("Setup & Backup (Excludes Cookies)").strong());

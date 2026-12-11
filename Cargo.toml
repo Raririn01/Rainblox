@@ -1,6 +1,6 @@
 [package]
 name = "rainblox"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Pure-Rust multi-account Roblox Auto-Rejoin Watchdog with isolated cookies and native egui UI"
 
@@ -36,6 +36,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

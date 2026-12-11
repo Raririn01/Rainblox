@@ -102,6 +102,12 @@ fn default_fps_cap() -> u32 {
 fn default_window_gap() -> i32 {
     0
 }
+fn default_eco_cpu_mode() -> String {
+    "off".to_string()
+}
+fn default_ram_trim_interval() -> u64 {
+    60
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -157,6 +163,16 @@ pub struct AppConfig {
     pub fps_cap: u32,
     #[serde(default)]
     pub low_graphics_mode: bool,
+    #[serde(default)]
+    pub potato_textures: bool,
+    #[serde(default)]
+    pub potato_xml_settings: bool,
+    #[serde(default = "default_eco_cpu_mode")]
+    pub eco_cpu_mode: String,
+    #[serde(default)]
+    pub ram_trim_enabled: bool,
+    #[serde(default = "default_ram_trim_interval")]
+    pub ram_trim_interval_sec: u64,
     pub discord_webhook_url: String,
     #[serde(default = "default_game_presets")]
     pub game_presets: Vec<GamePreset>,
@@ -193,6 +209,11 @@ impl Default for AppConfig {
             window_gap_px: 0,
             fps_cap: 60,
             low_graphics_mode: false,
+            potato_textures: false,
+            potato_xml_settings: false,
+            eco_cpu_mode: "off".to_string(),
+            ram_trim_enabled: false,
+            ram_trim_interval_sec: 60,
             discord_webhook_url: String::new(),
             game_presets: default_game_presets(),
         }
@@ -285,6 +306,10 @@ pub fn normalize_config(mut cfg: AppConfig) -> AppConfig {
     } else {
         cfg.fps_cap.clamp(10, 240)
     };
+    if !matches!(cfg.eco_cpu_mode.as_str(), "off" | "below_normal" | "eco") {
+        cfg.eco_cpu_mode = "off".to_string();
+    }
+    cfg.ram_trim_interval_sec = cfg.ram_trim_interval_sec.clamp(15, 600);
     cfg.game_presets = normalize_game_presets(cfg.game_presets);
     cfg
 }
