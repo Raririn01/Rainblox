@@ -1,8 +1,12 @@
 pub mod accounts;
+pub mod backup;
 pub mod config;
+pub mod diagnostics;
 pub mod i18n;
 pub mod log_parser;
 pub mod roblox_api;
+pub mod telemetry;
 pub mod ui;
 pub mod watchdog;
 pub mod win32;
+pub mod workspaces;

@@ -3,6 +3,8 @@ accounts.json
 accounts.json.tmp
 config.json
 config.json.tmp
+workspaces/
+*.rbxenc
 
 # Rust build outputs & executables
 /target/

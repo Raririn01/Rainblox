@@ -8,10 +8,11 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::{mpsc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND,
     INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_ABANDONED, WAIT_OBJECT_0,
@@ -27,6 +28,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetProcessTimes, OpenProcess, ProcessPowerThrottling, ReleaseMutex,
     SetPriorityClass, SetProcessInformation, TerminateProcess, WaitForSingleObject,
@@ -37,11 +39,13 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, MoveWindow,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, SystemParametersInfoW, SPI_GETWORKAREA,
-    SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindowVisible, MoveWindow, SetForegroundWindow, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT,
 };
+
+use crate::accounts::AccountWindowRect;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -576,16 +580,37 @@ pub fn kill_all_roblox_processes() -> Result<(), String> {
     Ok(())
 }
 
-pub fn check_internet() -> bool {
-    let Ok(addrs) = "www.roblox.com:443".to_socket_addrs() else {
+fn can_tcp_connect(host_port: &str, timeout: Duration) -> bool {
+    let Ok(addrs) = host_port.to_socket_addrs() else {
         return false;
     };
     for addr in addrs {
-        if TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok() {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
             return true;
         }
     }
     false
+}
+
+pub fn check_internet() -> bool {
+    let timeout = Duration::from_secs(3);
+    can_tcp_connect("www.roblox.com:443", timeout)
+        && can_tcp_connect("clientsettingscdn.roblox.com:443", timeout)
+}
+
+pub fn check_tcp_endpoint_ms(host_port: &str, timeout: Duration) -> Result<u64, String> {
+    let start = Instant::now();
+    let addrs = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host_port}: {e}"))?;
+    let mut last_err = String::from("No resolved addresses");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(_) => return Ok(start.elapsed().as_millis() as u64),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("TCP connect failed for {host_port}: {last_err}"))
 }
 
 pub fn find_roblox_player_exe() -> Option<PathBuf> {
@@ -757,6 +782,24 @@ struct EnumVisibleCtx {
     best_by_pid: HashMap<u32, (i64, isize)>,
 }
 
+unsafe fn get_window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+unsafe fn get_window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
 unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if IsWindowVisible(hwnd) == 0 {
         return 1;
@@ -765,6 +808,9 @@ unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if !ctx.target.contains(&pid) {
+        return 1;
+    }
+    if get_window_class_name(hwnd) == "#32770" {
         return 1;
     }
     if IsIconic(hwnd) != 0 {
@@ -827,6 +873,94 @@ pub fn get_visible_roblox_window_pids(candidate_pids: &[u32]) -> Vec<u32> {
     let mut out: Vec<u32> = ctx.visible.into_iter().collect();
     out.sort_unstable();
     out
+}
+
+unsafe extern "system" fn enum_dialog_children_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let parts = &mut *(lparam as *mut Vec<String>);
+    if get_window_class_name(hwnd).eq_ignore_ascii_case("static") {
+        let txt = get_window_text(hwnd);
+        let trimmed = txt.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    1
+}
+
+struct EnumErrorDialogCtx {
+    target: HashSet<u32>,
+    dialogs: HashMap<u32, String>,
+}
+
+unsafe extern "system" fn enum_error_dialog_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let ctx = &mut *(lparam as *mut EnumErrorDialogCtx);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if !ctx.target.contains(&pid) {
+        return 1;
+    }
+    if get_window_class_name(hwnd) != "#32770" {
+        return 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let parts_ptr = &mut parts as *mut Vec<String> as LPARAM;
+    let _ = EnumChildWindows(hwnd, Some(enum_dialog_children_cb), parts_ptr);
+
+    let joined = parts
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let message = if !joined.is_empty() {
+        joined
+    } else {
+        let title = get_window_text(hwnd)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !title.is_empty() {
+            title
+        } else {
+            "Roblox error dialog".to_string()
+        }
+    };
+    ctx.dialogs.entry(pid).or_insert(message);
+    1
+}
+
+pub fn get_roblox_error_dialogs(candidate_pids: &[u32]) -> HashMap<u32, String> {
+    if candidate_pids.is_empty() {
+        return HashMap::new();
+    }
+    let mut ctx = EnumErrorDialogCtx {
+        target: candidate_pids.iter().copied().collect(),
+        dialogs: HashMap::new(),
+    };
+    let ptr = &mut ctx as *mut EnumErrorDialogCtx as LPARAM;
+    unsafe {
+        let _ = EnumWindows(Some(enum_error_dialog_cb), ptr);
+    }
+    ctx.dialogs
+}
+
+pub fn dismiss_crash_handler_error_dialogs() -> Vec<(u32, String)> {
+    let crash_pids = get_crash_handler_pids();
+    if crash_pids.is_empty() {
+        return Vec::new();
+    }
+    let dialogs = get_roblox_error_dialogs(&crash_pids);
+    let mut dismissed = Vec::new();
+    for (pid, msg) in dialogs {
+        if kill_roblox_pid(pid).is_ok() {
+            dismissed.push((pid, msg));
+        }
+    }
+    dismissed.sort_by_key(|(pid, _)| *pid);
+    dismissed
 }
 
 pub fn is_roblox_pid_hung(pid: u32) -> bool {
@@ -1254,6 +1388,114 @@ pub fn get_roblox_ram_usage_mb(pids: &[u32]) -> u64 {
     total_bytes / (1024 * 1024)
 }
 
+pub fn get_roblox_ram_usage_by_pid(pids: &[u32]) -> HashMap<u32, u64> {
+    let mut map = HashMap::new();
+    for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            continue;
+        }
+        let bytes = query_working_set_bytes(h);
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        map.insert(pid, bytes / (1024 * 1024));
+    }
+    map
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemResourceInfo {
+    pub total_ram_mb: u64,
+    pub avail_ram_mb: u64,
+    pub ram_used_pct: u8,
+    pub cpu_cores: usize,
+}
+
+impl Default for SystemResourceInfo {
+    fn default() -> Self {
+        Self {
+            total_ram_mb: 16384,
+            avail_ram_mb: 8192,
+            ram_used_pct: 50,
+            cpu_cores: 4,
+        }
+    }
+}
+
+pub fn get_system_resources() -> SystemResourceInfo {
+    let cpu_cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut ms) };
+    if ok != 0 && ms.ullTotalPhys > 0 {
+        let total_ram_mb = (ms.ullTotalPhys / (1024 * 1024)).max(1);
+        let avail_ram_mb = ms.ullAvailPhys / (1024 * 1024);
+        let ram_used_pct = ms.dwMemoryLoad.min(100) as u8;
+        SystemResourceInfo {
+            total_ram_mb,
+            avail_ram_mb,
+            ram_used_pct,
+            cpu_cores,
+        }
+    } else {
+        SystemResourceInfo {
+            cpu_cores,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn capture_roblox_window_rect(pid: u32) -> Option<AccountWindowRect> {
+    if pid == 0 {
+        return None;
+    }
+    let mut ctx = EnumVisibleCtx {
+        target: [pid].into_iter().collect(),
+        visible: HashSet::new(),
+        best_by_pid: HashMap::new(),
+    };
+    let ptr = &mut ctx as *mut EnumVisibleCtx as LPARAM;
+    unsafe {
+        let _ = EnumWindows(Some(enum_window_cb), ptr);
+    }
+    let (_, hwnd_raw) = ctx.best_by_pid.get(&pid)?;
+    let hwnd = *hwnd_raw as HWND;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { GetWindowRect(hwnd, &mut rect) };
+    if ok == 0 {
+        return None;
+    }
+    let width = (rect.right - rect.left).max(320);
+    let height = (rect.bottom - rect.top).max(240);
+    let cx = rect.left + width / 2;
+    let cy = rect.top + height / 2;
+    let mons = list_monitors();
+    let mon = mons
+        .iter()
+        .find(|m| cx >= m.left && cx < m.left + m.width && cy >= m.top && cy < m.top + m.height)
+        .or_else(|| mons.first())?;
+    let mut out = AccountWindowRect {
+        monitor: mon.index,
+        x: rect.left - mon.left,
+        y: rect.top - mon.top,
+        width,
+        height,
+    };
+    out.normalize();
+    Some(out)
+}
+
 pub fn open_nvidia_control_panel() -> Result<(), String> {
     if Command::new("nvcplui.exe").spawn().is_ok() {
         return Ok(());
@@ -1399,6 +1641,31 @@ pub fn arrange_roblox_windows(
     custom_height: i32,
     gap_px: i32,
 ) -> usize {
+    arrange_roblox_windows_with_rects(
+        pids,
+        pid_titles,
+        pid_slots,
+        &HashMap::new(),
+        monitor_index,
+        mode,
+        custom_width,
+        custom_height,
+        gap_px,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn arrange_roblox_windows_with_rects(
+    pids: &[u32],
+    pid_titles: &HashMap<u32, String>,
+    pid_slots: &HashMap<u32, usize>,
+    pid_rects: &HashMap<u32, AccountWindowRect>,
+    monitor_index: usize,
+    mode: &str,
+    custom_width: i32,
+    custom_height: i32,
+    gap_px: i32,
+) -> usize {
     if pids.is_empty() {
         return 0;
     }
@@ -1423,50 +1690,84 @@ pub fn arrange_roblox_windows(
     }
 
     let mut used_slots = HashSet::new();
-    let mut resolved_slots = Vec::with_capacity(ordered.len());
-    let mut pending_auto = Vec::with_capacity(ordered.len());
-
-    for &(pid, _) in &ordered {
+    let mut auto_indices = Vec::new();
+    for (i, &(pid, _)) in ordered.iter().enumerate() {
+        if pid_rects.contains_key(&pid) {
+            continue;
+        }
         if let Some(&slot_one_based) = pid_slots.get(&pid) {
             let slot0 = slot_one_based.saturating_sub(1);
             used_slots.insert(slot0);
-            resolved_slots.push(Some(slot0));
         } else {
-            resolved_slots.push(None);
-            pending_auto.push(resolved_slots.len() - 1);
+            auto_indices.push(i);
         }
     }
+
+    let mut slot_by_pos: HashMap<usize, usize> = HashMap::new();
     let mut next_free = 0usize;
-    for pos in pending_auto {
-        while used_slots.contains(&next_free) {
+    for (i, &(pid, _)) in ordered.iter().enumerate() {
+        if pid_rects.contains_key(&pid) {
+            continue;
+        }
+        if let Some(&slot_one_based) = pid_slots.get(&pid) {
+            slot_by_pos.insert(i, slot_one_based.saturating_sub(1));
+        } else {
+            while used_slots.contains(&next_free) {
+                next_free += 1;
+            }
+            used_slots.insert(next_free);
+            slot_by_pos.insert(i, next_free);
             next_free += 1;
         }
-        used_slots.insert(next_free);
-        resolved_slots[pos] = Some(next_free);
-        next_free += 1;
     }
-    let slot_indices: Vec<usize> = resolved_slots
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| s.unwrap_or(i))
+
+    let auto_positions: Vec<usize> = slot_by_pos.keys().copied().collect();
+    let mut sorted_auto_positions = auto_positions;
+    sorted_auto_positions.sort_unstable();
+    let slot_indices: Vec<usize> = sorted_auto_positions
+        .iter()
+        .map(|pos| slot_by_pos[pos])
         .collect();
 
     let mons = list_monitors();
     let mon = &mons[monitor_index.min(mons.len().saturating_sub(1))];
-    let rects = compute_snap_rects(
-        mode,
-        mon.left,
-        mon.top,
-        mon.width,
-        mon.height,
-        &slot_indices,
-        custom_width,
-        custom_height,
-        gap_px,
-    );
+    let snap_rects = if slot_indices.is_empty() {
+        Vec::new()
+    } else {
+        compute_snap_rects(
+            mode,
+            mon.left,
+            mon.top,
+            mon.width,
+            mon.height,
+            &slot_indices,
+            custom_width,
+            custom_height,
+            gap_px,
+        )
+    };
+    let mut snap_by_pos: HashMap<usize, (i32, i32, i32, i32)> = HashMap::new();
+    for (pos, rect) in sorted_auto_positions.into_iter().zip(snap_rects.into_iter()) {
+        snap_by_pos.insert(pos, rect);
+    }
 
     let mut arranged = 0usize;
-    for ((pid, hwnd), (x, y, w, h)) in ordered.into_iter().zip(rects.into_iter()) {
+    for (pos, (pid, hwnd)) in ordered.into_iter().enumerate() {
+        let (x, y, w, h) = if let Some(custom) = pid_rects.get(&pid) {
+            let target_mon = &mons[custom.monitor.min(mons.len().saturating_sub(1))];
+            let w = custom.width.clamp(320, target_mon.width);
+            let h = custom.height.clamp(240, target_mon.height);
+            let x = (target_mon.left + custom.x)
+                .clamp(target_mon.left, target_mon.left + target_mon.width - w);
+            let y = (target_mon.top + custom.y)
+                .clamp(target_mon.top, target_mon.top + target_mon.height - h);
+            (x, y, w, h)
+        } else if let Some(&rect) = snap_by_pos.get(&pos) {
+            rect
+        } else {
+            continue;
+        };
+
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = MoveWindow(hwnd, x, y, w, h, 1);

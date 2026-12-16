@@ -1,6 +1,6 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -9,12 +9,18 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontFamily, Id, Margin, RichText, Rounding, Stroke, Vec2};
 
-use crate::accounts::{normalize_cookie, AccountProfile, AccountStore};
-use crate::config::{
-    export_config_json, import_config_json, parse_target_override, save_config, AppConfig, GamePreset,
+use crate::accounts::{normalize_cookie, AccountProfile, AccountStore, AccountWindowRect};
+use crate::backup::{
+    validate_config_safety, validate_raw_import_file, BackupBundle, ImportValidationReport,
 };
-use crate::i18n::{status_label, tr};
+use crate::config::{
+    export_config_json, import_config_json, parse_target_override, save_config, AppConfig,
+    GamePreset, APP_VERSION,
+};
+use crate::diagnostics::DiagnosticReport;
+use crate::i18n::{is_en, status_label, timing_help, tr};
 use crate::roblox_api::{GameInfo, QuickLoginSession, RobloxAuthClient, QUICK_LOGIN_CONFIRM_URL};
+use crate::telemetry::{advice_for_status, DailyReport, RecoveryActionKind, SafeModeAssessment};
 use crate::watchdog::{AccountSnapshot, CookieCheckItem, MultiWatchdogSnapshot, WatchdogController};
 use crate::win32::{
     apply_potato_textures, apply_roblox_client_settings, apply_roblox_global_basic_settings,
@@ -22,6 +28,10 @@ use crate::win32::{
     relaunch_as_admin, restore_potato_textures, restore_roblox_global_basic_settings,
     snap_zone_normalized_rects, MonitorInfo, MultiInstanceGuard,
 };
+use crate::workspaces::{WorkspaceManager, WorkspaceProfile};
+
+#[path = "ui_panels.rs"]
+mod ui_panels;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
@@ -36,6 +46,7 @@ enum SortMode {
     Recent,
     Name,
     Status,
+    Health,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +81,40 @@ enum BgEvent {
         toast: Option<(String, bool)>,
     },
     GameLookupResult(bool, Result<GameInfo, String>), // bool: true=wizard, false=settings preset
+    DiagnosticsReady(DiagnosticReport),
+}
+
+#[derive(Clone)]
+pub(super) enum SafeModePendingAction {
+    LaunchSelected {
+        ids: Vec<String>,
+        place_override: String,
+        ps_override: String,
+    },
+    ResumeAll,
+    RejoinAll,
+    RejoinSelected {
+        ids: Vec<String>,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct SafeModePrompt {
+    pub assessment: SafeModeAssessment,
+    pub action: SafeModePendingAction,
+}
+
+#[derive(Clone)]
+pub(super) enum ImportPayload {
+    ConfigOnly(AppConfig),
+    FullBundle(BackupBundle),
+}
+
+#[derive(Clone)]
+pub(super) struct PendingImportReview {
+    pub filename: String,
+    pub payload: ImportPayload,
+    pub report: ImportValidationReport,
 }
 
 struct ToastItem {
@@ -188,11 +233,42 @@ pub struct RainbloxApp {
     monitors: Vec<MonitorInfo>,
     search: String,
     filter: FilterMode,
+    game_filter: String,
     group_filter: String,
+    status_filter: String,
+    only_errors_filter: bool,
     sort: SortMode,
     selected_ids: HashSet<String>,
     target_override: String,
+    batch_preset_id: String,
+    batch_group_input: String,
     last_idle_poll: Instant,
+
+    // Dashboard & New Feature Modals
+    show_dashboard: bool,
+    window_rect_drafts: HashMap<String, Option<AccountWindowRect>>,
+    window_rect_dirty: bool,
+    workspace_mgr: WorkspaceManager,
+    workspaces_cache: Vec<WorkspaceProfile>,
+    workspace_modal_open: bool,
+    ws_new_name: String,
+    ws_new_desc: String,
+    diag_modal_open: bool,
+    diag_busy: bool,
+    diag_report: Option<DiagnosticReport>,
+    safe_mode_prompt: Option<SafeModePrompt>,
+    backup_modal_open: bool,
+    backup_password: String,
+    backup_use_dpapi: bool,
+    backup_include_cookies: bool,
+    pending_import_review: Option<PendingImportReview>,
+    report_dates: Vec<String>,
+    selected_report_date: String,
+    cached_daily_report: Option<DailyReport>,
+    whats_new_open: bool,
+    feedback_category: String,
+    feedback_note: String,
+    feedback_attach_diag: bool,
 
     // Settings drawer
     drawer_open: bool,
@@ -205,6 +281,10 @@ pub struct RainbloxApp {
     cfg_cooldown: String,
     cfg_stagger: String,
     cfg_freeze_grace: String,
+    cfg_tray_grace: String,
+    cfg_join_timeout: String,
+    cfg_load_timeout: String,
+    cfg_load_stall_grace: String,
     log_filter_account: String,
     batch_cookie_checking: bool,
     potato_tex_active: bool,
@@ -242,9 +322,28 @@ impl RainbloxApp {
         let cfg_cooldown = cfg.relaunch_cooldown_sec.to_string();
         let cfg_stagger = cfg.launch_stagger_sec.to_string();
         let cfg_freeze_grace = cfg.freeze_grace_sec.to_string();
-        let dev_open_appearance =
-            std::env::var("RAINBLOX_DEV_OPEN_TAB").ok().as_deref() == Some("appearance");
+        let cfg_tray_grace = cfg.tray_grace_sec.to_string();
+        let cfg_join_timeout = cfg.join_timeout_sec.to_string();
+        let cfg_load_timeout = cfg.load_timeout_sec.to_string();
+        let cfg_load_stall_grace = cfg.load_stall_grace_sec.to_string();
+        let dev_open_tab = std::env::var("RAINBLOX_DEV_OPEN_TAB").ok();
+        let (drawer_open, drawer_tab) = match dev_open_tab.as_deref() {
+            Some("appearance") => (true, SettingsTab::Appearance),
+            Some("settings") => (true, SettingsTab::GamesAndRejoin),
+            _ => (false, SettingsTab::GamesAndRejoin),
+        };
         let potato_tex_active = is_potato_textures_active(None);
+        let base_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let workspace_mgr = WorkspaceManager::new(base_dir);
+        let workspaces_cache = workspace_mgr.list();
+        let whats_new_open = cfg.setup_completed && cfg.last_seen_version != APP_VERSION;
+        let mut window_rect_drafts = HashMap::new();
+        for acc in &snapshot.accounts {
+            window_rect_drafts.insert(acc.account_id.clone(), acc.window_rect.clone());
+        }
 
         Self {
             ctrl,
@@ -259,17 +358,42 @@ impl RainbloxApp {
             monitors,
             search: String::new(),
             filter: FilterMode::All,
+            game_filter: String::new(),
             group_filter: String::new(),
+            status_filter: String::new(),
+            only_errors_filter: false,
             sort: SortMode::Recent,
             selected_ids: HashSet::new(),
             target_override: String::new(),
+            batch_preset_id: "__keep__".to_string(),
+            batch_group_input: String::new(),
             last_idle_poll: Instant::now(),
-            drawer_open: dev_open_appearance,
-            drawer_tab: if dev_open_appearance {
-                SettingsTab::Appearance
-            } else {
-                SettingsTab::GamesAndRejoin
-            },
+            show_dashboard: true,
+            window_rect_drafts,
+            window_rect_dirty: false,
+            workspace_mgr,
+            workspaces_cache,
+            workspace_modal_open: false,
+            ws_new_name: String::new(),
+            ws_new_desc: String::new(),
+            diag_modal_open: false,
+            diag_busy: false,
+            diag_report: None,
+            safe_mode_prompt: None,
+            backup_modal_open: false,
+            backup_password: String::new(),
+            backup_use_dpapi: false,
+            backup_include_cookies: false,
+            pending_import_review: None,
+            report_dates: Vec::new(),
+            selected_report_date: String::new(),
+            cached_daily_report: None,
+            whats_new_open,
+            feedback_category: "Bug Report".to_string(),
+            feedback_note: String::new(),
+            feedback_attach_diag: true,
+            drawer_open,
+            drawer_tab,
             new_preset_input: String::new(),
             new_preset_ps: String::new(),
             new_preset_info: None,
@@ -278,6 +402,10 @@ impl RainbloxApp {
             cfg_cooldown,
             cfg_stagger,
             cfg_freeze_grace,
+            cfg_tray_grace,
+            cfg_join_timeout,
+            cfg_load_timeout,
+            cfg_load_stall_grace,
             log_filter_account: String::new(),
             batch_cookie_checking: false,
             potato_tex_active,
@@ -306,6 +434,11 @@ impl RainbloxApp {
         self.cfg_tp_grace = self.cfg_draft.teleport_grace_sec.to_string();
         self.cfg_cooldown = self.cfg_draft.relaunch_cooldown_sec.to_string();
         self.cfg_stagger = self.cfg_draft.launch_stagger_sec.to_string();
+        self.cfg_freeze_grace = self.cfg_draft.freeze_grace_sec.to_string();
+        self.cfg_tray_grace = self.cfg_draft.tray_grace_sec.to_string();
+        self.cfg_join_timeout = self.cfg_draft.join_timeout_sec.to_string();
+        self.cfg_load_timeout = self.cfg_draft.load_timeout_sec.to_string();
+        self.cfg_load_stall_grace = self.cfg_draft.load_stall_grace_sec.to_string();
     }
 
     fn persist_config(&mut self, ctx: &egui::Context, next: AppConfig) {
@@ -606,6 +739,10 @@ impl RainbloxApp {
                         self.push_toast(msg, is_err);
                     }
                 }
+                BgEvent::DiagnosticsReady(rep) => {
+                    self.diag_busy = false;
+                    self.diag_report = Some(rep);
+                }
             }
         }
     }
@@ -657,13 +794,48 @@ impl RainbloxApp {
             .accounts
             .iter()
             .filter(|a| {
+                if !self.game_filter.is_empty() && a.game_name != self.game_filter {
+                    return false;
+                }
                 if !self.group_filter.is_empty() && a.group_tag != self.group_filter {
+                    return false;
+                }
+                if !self.status_filter.is_empty() && a.status != self.status_filter {
+                    return false;
+                }
+                if self.only_errors_filter
+                    && !matches!(
+                        a.status.as_str(),
+                        "AUTH_ERROR"
+                            | "OUTDATED_CLIENT"
+                            | "ACCOUNT_RESTRICTED"
+                            | "NEED_ADMIN"
+                            | "MAX_RETRIES"
+                            | "ERROR_DIALOG"
+                            | "FROZEN"
+                            | "DISCONNECTED"
+                            | "TRAY_ONLY"
+                            | "HOME_APP"
+                            | "NOT_RUNNING"
+                            | "RATE_LIMITED"
+                            | "OFFLINE"
+                    )
+                    && a.last_error_message.is_empty()
+                {
                     return false;
                 }
                 if !q.is_empty() {
                     let hay = format!(
-                        "{} {} {} {} {} {}",
-                        a.label, a.username, a.user_id, a.place_id, a.game_name, a.group_tag
+                        "{} {} {} {} {} {} {} {} {}",
+                        a.label,
+                        a.username,
+                        a.user_id,
+                        a.place_id,
+                        a.game_name,
+                        a.group_tag,
+                        a.status,
+                        a.last_event,
+                        a.last_error_message
                     )
                     .to_ascii_lowercase();
                     if !hay.contains(&q) {
@@ -684,6 +856,7 @@ impl RainbloxApp {
             SortMode::Recent => list.sort_by(|a, b| b.last_used_at.total_cmp(&a.last_used_at)),
             SortMode::Name => list.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase())),
             SortMode::Status => list.sort_by(|a, b| a.status.cmp(&b.status)),
+            SortMode::Health => list.sort_by(|a, b| a.health_score.cmp(&b.health_score)),
         }
 
         (list, run_cnt, idle_cnt, att_cnt)
@@ -798,6 +971,55 @@ impl eframe::App for RainbloxApp {
                             }
                         }
 
+                        // Pause All / Resume All global Watchdog suspension
+                        let en_lang = is_en(lang);
+                        let is_paused_all = self.snapshot.paused_all;
+                        let pr_lbl = if is_paused_all {
+                            if en_lang { "Resume All" } else { "Resume All (เดินต่อ)" }
+                        } else if en_lang {
+                            "Pause All"
+                        } else {
+                            "Pause All (พักรีจอยน์)"
+                        };
+                        let pr_btn = if is_paused_all {
+                            egui::Button::new(RichText::new(pr_lbl).strong().color(Color32::BLACK))
+                                .fill(Color32::from_rgb(251, 191, 36))
+                                .rounding(Rounding::same(8.0))
+                        } else {
+                            egui::Button::new(pr_lbl).rounding(Rounding::same(8.0))
+                        };
+                        if ui.add(pr_btn).clicked() {
+                            if is_paused_all {
+                                let enabled_cnt = self.snapshot.accounts.iter().filter(|a| a.enabled).count();
+                                self.trigger_safe_mode_or_run(
+                                    ctx,
+                                    enabled_cnt,
+                                    SafeModePendingAction::ResumeAll,
+                                );
+                            } else {
+                                self.snapshot = self.ctrl.pause_all();
+                                self.push_toast("Paused all Auto-Rejoin timers", false);
+                            }
+                        }
+
+                        // Workspace switcher button
+                        let ws_lbl = if self.cfg.active_workspace.is_empty() {
+                            if en_lang { "Workspace" } else { "Workspace" }.to_string()
+                        } else {
+                            format!("WS: {}", self.cfg.active_workspace)
+                        };
+                        if ui.add(egui::Button::new(ws_lbl).rounding(Rounding::same(8.0))).clicked() {
+                            self.reload_workspaces();
+                            self.workspace_modal_open = true;
+                        }
+
+                        // Diagnose button
+                        let diag_lbl = if en_lang { "Diagnose" } else { "ตรวจระบบ" };
+                        if ui.add(egui::Button::new(diag_lbl).rounding(Rounding::same(8.0))).clicked() {
+                            self.diag_modal_open = true;
+                            self.trigger_diagnostics(ctx);
+                        }
+
                         // Multi-instance pill
                         let multi_st = self.snapshot.multi_lock_status.as_str();
                         let (m_bg, m_fg, m_border) = match multi_st {
@@ -872,6 +1094,16 @@ impl eframe::App for RainbloxApp {
                             ui.label(RichText::new(ver).size(11.5).color(Color32::from_rgb(120, 130, 145)));
                         }
                     }
+                    ui.label(RichText::new("|").size(11.0).color(Color32::from_rgb(65, 74, 92)));
+                    ui.label(
+                        RichText::new(format!(
+                            "RAM {} MB (Free {:.1} GB)",
+                            self.snapshot.total_roblox_ram_mb,
+                            self.snapshot.system_resources.avail_ram_mb as f32 / 1024.0
+                        ))
+                        .size(11.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let adm = is_admin();
@@ -881,6 +1113,9 @@ impl eframe::App for RainbloxApp {
                             if adm { Color32::from_rgb(20, 50, 35) } else { Color32::from_rgb(55, 45, 20) },
                             if adm { accent } else { Color32::from_rgb(251, 191, 36) },
                         );
+                        if ui.small_button(format!("v{APP_VERSION} • What's New")).clicked() {
+                            self.whats_new_open = true;
+                        }
                         if ui.button(strings.settings_tab).clicked() {
                             self.drawer_open = true;
                             self.drawer_tab = SettingsTab::GamesAndRejoin;
@@ -909,15 +1144,19 @@ impl eframe::App for RainbloxApp {
                 });
         }
 
-        // Main Central Panel (Search + Filters + Split Board)
+        // Main Central Panel (Dashboard + Search + Filters + Split Board)
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(10, 12, 17)).inner_margin(Margin::symmetric(16.0, 12.0)))
             .show(ctx, |ui| {
+                self.render_dashboard_panel(ui, ctx, accent);
+                ui.add_space(8.0);
+
                 let (filtered, run_c, idle_c, att_c) = self.filtered_accounts();
                 let total_c = self.snapshot.accounts.len();
+                let en = is_en(&self.cfg.language);
 
-                // Row 1: Search + Filter pills + Group + Sort
-                ui.horizontal(|ui| {
+                // Row 1: Search + Filter pills + Game/Group/Status/Errors + Sort
+                ui.horizontal_wrapped(|ui| {
                     egui::Frame::none()
                         .fill(Color32::from_rgb(17, 21, 32))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 53, 73)))
@@ -931,14 +1170,14 @@ impl eframe::App for RainbloxApp {
                                     egui::TextEdit::singleline(&mut self.search)
                                         .hint_text(strings.search_hint)
                                         .frame(false)
-                                        .desired_width(210.0),
+                                        .desired_width(175.0),
                                 );
                                 if !self.search.is_empty() && ui.small_button("X").clicked() {
                                     self.search.clear();
                                 }
                             });
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
 
                     egui::Frame::none()
                         .fill(Color32::from_rgb(16, 20, 30))
@@ -962,42 +1201,116 @@ impl eframe::App for RainbloxApp {
                             });
                         });
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let sort_lbl = match self.sort {
-                            SortMode::Recent => strings.sort_recent,
-                            SortMode::Name => strings.sort_name,
-                            SortMode::Status => strings.sort_status,
-                        };
-                        egui::ComboBox::from_id_salt("sort_combo")
-                            .selected_text(sort_lbl)
-                            .width(125.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.sort, SortMode::Recent, strings.sort_recent);
-                                ui.selectable_value(&mut self.sort, SortMode::Name, strings.sort_name);
-                                ui.selectable_value(&mut self.sort, SortMode::Status, strings.sort_status);
-                            });
-
-                        let mut groups: BTreeSet<String> = BTreeSet::new();
-                        for a in &self.snapshot.accounts {
-                            if !a.group_tag.is_empty() {
-                                groups.insert(a.group_tag.clone());
-                            }
+                    let mut games: BTreeSet<String> = BTreeSet::new();
+                    let mut groups: BTreeSet<String> = BTreeSet::new();
+                    let mut statuses: BTreeSet<String> = BTreeSet::new();
+                    for a in &self.snapshot.accounts {
+                        if !a.game_name.is_empty() {
+                            games.insert(a.game_name.clone());
                         }
-                        let grp_txt = if self.group_filter.is_empty() {
-                            strings.all_groups.to_string()
-                        } else {
-                            self.group_filter.clone()
-                        };
-                        egui::ComboBox::from_id_salt("group_combo")
-                            .selected_text(grp_txt)
-                            .width(115.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.group_filter, String::new(), strings.all_groups);
-                                for g in groups {
-                                    ui.selectable_value(&mut self.group_filter, g.clone(), g);
-                                }
-                            });
-                    });
+                        if !a.group_tag.is_empty() {
+                            groups.insert(a.group_tag.clone());
+                        }
+                        statuses.insert(a.status.clone());
+                    }
+
+                    let game_txt = if self.game_filter.is_empty() {
+                        if en { "All Games" } else { "ทุกเกม" }.to_string()
+                    } else {
+                        self.game_filter.clone()
+                    };
+                    egui::ComboBox::from_id_salt("game_combo")
+                        .selected_text(game_txt)
+                        .width(115.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.game_filter,
+                                String::new(),
+                                if en { "All Games" } else { "ทุกเกม" },
+                            );
+                            for g in games {
+                                ui.selectable_value(&mut self.game_filter, g.clone(), g);
+                            }
+                        });
+
+                    let grp_txt = if self.group_filter.is_empty() {
+                        strings.all_groups.to_string()
+                    } else {
+                        self.group_filter.clone()
+                    };
+                    egui::ComboBox::from_id_salt("group_combo")
+                        .selected_text(grp_txt)
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.group_filter, String::new(), strings.all_groups);
+                            for g in groups {
+                                ui.selectable_value(&mut self.group_filter, g.clone(), g);
+                            }
+                        });
+
+                    let st_txt = if self.status_filter.is_empty() {
+                        if en { "All Status" } else { "ทุกสถานะ" }.to_string()
+                    } else {
+                        status_label(&self.cfg.language, &self.status_filter).to_string()
+                    };
+                    egui::ComboBox::from_id_salt("status_filter_combo")
+                        .selected_text(st_txt)
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.status_filter,
+                                String::new(),
+                                if en { "All Status" } else { "ทุกสถานะ" },
+                            );
+                            for st in statuses {
+                                let lbl = status_label(&self.cfg.language, &st);
+                                ui.selectable_value(&mut self.status_filter, st.clone(), lbl);
+                            }
+                        });
+
+                    ui.checkbox(
+                        &mut self.only_errors_filter,
+                        if en { "Errors Only" } else { "เฉพาะ Error" },
+                    );
+
+                    let sort_lbl = match self.sort {
+                        SortMode::Recent => strings.sort_recent,
+                        SortMode::Name => strings.sort_name,
+                        SortMode::Status => strings.sort_status,
+                        SortMode::Health => {
+                            if en { "Health (Low->High)" } else { "สุขภาพ (ต่ำ->สูง)" }
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("sort_combo")
+                        .selected_text(sort_lbl)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.sort, SortMode::Recent, strings.sort_recent);
+                            ui.selectable_value(&mut self.sort, SortMode::Name, strings.sort_name);
+                            ui.selectable_value(&mut self.sort, SortMode::Status, strings.sort_status);
+                            ui.selectable_value(
+                                &mut self.sort,
+                                SortMode::Health,
+                                if en { "Health (Low->High)" } else { "สุขภาพ (ต่ำ->สูง)" },
+                            );
+                        });
+
+                    if !self.search.is_empty()
+                        || !self.game_filter.is_empty()
+                        || !self.group_filter.is_empty()
+                        || !self.status_filter.is_empty()
+                        || self.only_errors_filter
+                        || self.filter != FilterMode::All
+                    {
+                        if ui.small_button(if en { "Reset Filters" } else { "ล้างตัวกรอง" }).clicked() {
+                            self.search.clear();
+                            self.game_filter.clear();
+                            self.group_filter.clear();
+                            self.status_filter.clear();
+                            self.only_errors_filter = false;
+                            self.filter = FilterMode::All;
+                        }
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -1062,15 +1375,16 @@ impl eframe::App for RainbloxApp {
                             match parse_target_override(&raw_ov, &fallback) {
                                 Ok((p_ov, ps_ov)) => {
                                     let p_send = if raw_ov.trim().is_empty() { String::new() } else { p_ov };
-                                    let ctrl = Arc::clone(&self.ctrl);
-                                    let tx = self.tx.clone();
-                                    let c = ctx.clone();
-                                    thread::spawn(move || {
-                                        let _ = ctrl.launch_selected(&ids, &p_send, &ps_ov);
-                                        let _ = tx.send(BgEvent::Snapshot(ctrl.snapshot()));
-                                        let _ = tx.send(BgEvent::Toast(format!("Launched {} account(s)", ids.len()), false));
-                                        c.request_repaint();
-                                    });
+                                    let req_cnt = ids.len();
+                                    self.trigger_safe_mode_or_run(
+                                        ctx,
+                                        req_cnt,
+                                        SafeModePendingAction::LaunchSelected {
+                                            ids,
+                                            place_override: p_send,
+                                            ps_override: ps_ov,
+                                        },
+                                    );
                                 }
                                 Err(e) => self.push_toast(e, true),
                             }
@@ -1083,6 +1397,122 @@ impl eframe::App for RainbloxApp {
                         );
                     });
                 });
+
+                // Batch Action Bar (when >= 1 account selected)
+                if !self.selected_ids.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(tint_dark(Color32::from_rgb(17, 21, 32), accent, 0.08))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85),
+                        ))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let sel_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(if en {
+                                        format!("Batch ({}):", sel_ids.len())
+                                    } else {
+                                        format!("ทำงานเป็นชุด ({} บัญชี):", sel_ids.len())
+                                    })
+                                    .strong()
+                                    .size(12.0)
+                                    .color(accent),
+                                );
+                                if ui.small_button(if en { "Rejoin Selected" } else { "รีจอยน์ที่เลือก" }).clicked() {
+                                    let req_cnt = sel_ids.len();
+                                    self.trigger_safe_mode_or_run(
+                                        ctx,
+                                        req_cnt,
+                                        SafeModePendingAction::RejoinSelected { ids: sel_ids.clone() },
+                                    );
+                                }
+                                if ui.small_button(if en { "Activate" } else { "เปิดใช้งาน" }).clicked() {
+                                    self.snapshot = self.ctrl.resume_accounts(&sel_ids);
+                                    self.push_toast(format!("Activated {} account(s)", sel_ids.len()), false);
+                                }
+                                if ui.small_button(if en { "Pause" } else { "พักใช้งาน" }).clicked() {
+                                    self.snapshot = self.ctrl.pause_accounts(&sel_ids, false);
+                                    self.push_toast(format!("Paused {} account(s)", sel_ids.len()), false);
+                                }
+                                if ui.small_button(if en { "Stop & Close" } else { "ปิดจอ & พัก" }).clicked() {
+                                    let ctrl = Arc::clone(&self.ctrl);
+                                    let tx = self.tx.clone();
+                                    let c = ctx.clone();
+                                    let ids_c = sel_ids.clone();
+                                    thread::spawn(move || {
+                                        let snap = ctrl.pause_accounts(&ids_c, true);
+                                        let _ = tx.send(BgEvent::Snapshot(snap));
+                                        let _ = tx.send(BgEvent::Toast(format!("Stopped {} account(s)", ids_c.len()), false));
+                                        c.request_repaint();
+                                    });
+                                }
+
+                                let preset_lbl = if self.batch_preset_id == "__keep__" {
+                                    if en { "Assign Game..." } else { "ตั้งเกมให้ชุดนี้..." }.to_string()
+                                } else {
+                                    self.cfg
+                                        .game_presets
+                                        .iter()
+                                        .find(|p| p.preset_id == self.batch_preset_id)
+                                        .map(|p| p.name.clone())
+                                        .unwrap_or_else(|| "Custom".to_string())
+                                };
+                                egui::ComboBox::from_id_salt("batch_game_combo")
+                                    .selected_text(preset_lbl)
+                                    .width(120.0)
+                                    .show_ui(ui, |ui| {
+                                        for p in &self.cfg.game_presets {
+                                            ui.selectable_value(
+                                                &mut self.batch_preset_id,
+                                                p.preset_id.clone(),
+                                                format!("{} ({})", p.name, p.place_id),
+                                            );
+                                        }
+                                    });
+                                if self.batch_preset_id != "__keep__"
+                                    && ui.small_button(if en { "Set Game" } else { "ใช้เกมนี้" }).clicked()
+                                {
+                                    let mut list = self.store.load();
+                                    for a in &mut list {
+                                        if sel_ids.contains(&a.account_id) {
+                                            a.game_preset_id = self.batch_preset_id.clone();
+                                            a.place_id.clear();
+                                        }
+                                    }
+                                    let _ = self.store.save(&list);
+                                    self.snapshot = self.ctrl.reload_accounts_from_store();
+                                    self.push_toast("Assigned game to selected accounts", false);
+                                }
+
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.batch_group_input)
+                                        .hint_text(if en { "Group tag" } else { "กลุ่ม" })
+                                        .desired_width(80.0),
+                                );
+                                if ui.small_button(if en { "Set Group" } else { "ตั้งกลุ่ม" }).clicked() {
+                                    let mut list = self.store.load();
+                                    let tag = self.batch_group_input.trim().to_string();
+                                    for a in &mut list {
+                                        if sel_ids.contains(&a.account_id) {
+                                            a.group_tag = tag.clone();
+                                        }
+                                    }
+                                    let _ = self.store.save(&list);
+                                    self.snapshot = self.ctrl.reload_accounts_from_store();
+                                    self.push_toast("Updated group tag for selected accounts", false);
+                                }
+
+                                if ui.small_button(if en { "Clear" } else { "ล้างเลือก" }).clicked() {
+                                    self.selected_ids.clear();
+                                }
+                            });
+                        });
+                }
 
                 ui.add_space(10.0);
 
@@ -1130,6 +1560,7 @@ impl eframe::App for RainbloxApp {
                 let mut pending_edit: Option<(String, AccountModalTab)> = None;
                 let mut pending_delete: Option<(String, String)> = None;
                 let mut pending_game_switch: Option<(String, String)> = None;
+                let mut pending_recovery: Option<(String, RecoveryActionKind)> = None;
                 let mut enable_all_clicked = false;
                 let mut disable_all_clicked = false;
 
@@ -1194,6 +1625,7 @@ impl eframe::App for RainbloxApp {
                                                 &mut pending_edit,
                                                 &mut pending_delete,
                                                 &mut pending_game_switch,
+                                                &mut pending_recovery,
                                             );
                                             ui.add_space(8.0);
                                         }
@@ -1202,7 +1634,14 @@ impl eframe::App for RainbloxApp {
                         },
                     );
                     if let Some(dragged_id) = dropped_to_inactive {
-                        pending_move = Some(((*dragged_id).clone(), false));
+                        if self
+                            .snapshot
+                            .accounts
+                            .iter()
+                            .any(|a| a.account_id == *dragged_id && a.enabled)
+                        {
+                            pending_move = Some(((*dragged_id).clone(), false));
+                        }
                     }
 
                     // Right Lane: Active
@@ -1268,6 +1707,7 @@ impl eframe::App for RainbloxApp {
                                                 &mut pending_edit,
                                                 &mut pending_delete,
                                                 &mut pending_game_switch,
+                                                &mut pending_recovery,
                                             );
                                             ui.add_space(8.0);
                                         }
@@ -1276,7 +1716,14 @@ impl eframe::App for RainbloxApp {
                         },
                     );
                     if let Some(dragged_id) = dropped_to_active {
-                        pending_move = Some(((*dragged_id).clone(), true));
+                        if self
+                            .snapshot
+                            .accounts
+                            .iter()
+                            .any(|a| a.account_id == *dragged_id && !a.enabled)
+                        {
+                            pending_move = Some(((*dragged_id).clone(), true));
+                        }
                     }
                 });
 
@@ -1345,11 +1792,73 @@ impl eframe::App for RainbloxApp {
                 if let Some((id, lbl)) = pending_delete {
                     self.confirm_delete_id = Some((id, lbl));
                 }
+                if let Some((id, kind)) = pending_recovery {
+                    match kind {
+                        RecoveryActionKind::RenewQuickLogin => {
+                            self.open_add_modal(ctx, AccountModalTab::QuickLogin, Some(id));
+                        }
+                        RecoveryActionKind::EditCookie => {
+                            self.open_add_modal(ctx, AccountModalTab::CookieInfo, Some(id));
+                        }
+                        RecoveryActionKind::EditPolicy => {
+                            self.open_add_modal(ctx, AccountModalTab::Policy, Some(id));
+                        }
+                        RecoveryActionKind::OpenRobloxUpdate => {
+                            let _ = Command::new("cmd")
+                                .args(["/c", "start", "", "https://www.roblox.com/download"])
+                                .spawn();
+                        }
+                        RecoveryActionKind::OpenRobloxWeb => {
+                            let _ = Command::new("cmd")
+                                .args(["/c", "start", "", "https://www.roblox.com/home"])
+                                .spawn();
+                        }
+                        RecoveryActionKind::RunAsAdmin => {
+                            match relaunch_as_admin() {
+                                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                Err(e) => self.push_toast(e, true),
+                            }
+                        }
+                        RecoveryActionKind::OpenDiagnose => {
+                            self.diag_modal_open = true;
+                            self.trigger_diagnostics(ctx);
+                        }
+                        RecoveryActionKind::IncreaseStagger => {
+                            let mut next = self.cfg.clone();
+                            next.launch_stagger_sec = (next.launch_stagger_sec + 5).min(60);
+                            self.persist_config(ctx, next);
+                            self.push_toast("Increased launch stagger delay by +5s", false);
+                        }
+                        RecoveryActionKind::RetryLaunch => {
+                            let ctrl = Arc::clone(&self.ctrl);
+                            let tx = self.tx.clone();
+                            let c = ctx.clone();
+                            thread::spawn(move || {
+                                match ctrl.reset_account_fatal_and_launch(&id) {
+                                    Ok(snap) => {
+                                        let _ = tx.send(BgEvent::Snapshot(snap));
+                                        let _ = tx.send(BgEvent::Toast("Reset & relaunched account".to_string(), false));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(BgEvent::Snapshot(ctrl.snapshot()));
+                                        let _ = tx.send(BgEvent::Toast(e, true));
+                                    }
+                                }
+                                c.request_repaint();
+                            });
+                        }
+                    }
+                }
             });
 
         // Modals
         self.render_account_modal(ctx, accent);
         self.render_wizard_modal(ctx, accent);
+        self.render_workspace_modal(ctx, accent);
+        self.render_diagnostics_modal(ctx, accent);
+        self.render_safe_mode_modal(ctx, accent);
+        self.render_backup_modal(ctx, accent);
+        self.render_whats_new_modal(ctx, accent);
         self.render_confirm_dialogs(ctx);
 
         // Floating bottom-left toasts
@@ -1394,6 +1903,7 @@ impl RainbloxApp {
         pending_edit: &mut Option<(String, AccountModalTab)>,
         pending_delete: &mut Option<(String, String)>,
         pending_game_switch: &mut Option<(String, String)>,
+        pending_recovery: &mut Option<(String, RecoveryActionKind)>,
     ) {
         let strings = tr(&self.cfg.language);
         let density = self.cfg.view_density.as_str();
@@ -1403,26 +1913,40 @@ impl RainbloxApp {
             _ => 11.0,
         };
 
+        let is_dragging_this = egui::DragAndDrop::payload::<String>(ui.ctx())
+            .is_some_and(|p| p.as_str() == acc.account_id);
         let is_live = acc.enabled && matches!(acc.status.as_str(), "IN_GAME" | "JOINING" | "LAUNCHING" | "TELEPORTING");
-        let card_border = if is_live {
+        let card_border = if is_dragging_this {
+            accent
+        } else if is_live {
             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90)
         } else {
             Color32::from_rgb(40, 48, 66)
         };
         let frame = egui::Frame::none()
-            .fill(Color32::from_rgb(21, 25, 35))
-            .stroke(Stroke::new(1.0_f32, card_border))
+            .fill(if is_dragging_this {
+                tint_dark(Color32::from_rgb(21, 25, 35), accent, 0.08)
+            } else {
+                Color32::from_rgb(21, 25, 35)
+            })
+            .stroke(Stroke::new(if is_dragging_this { 1.5_f32 } else { 1.0_f32 }, card_border))
             .rounding(Rounding::same(10.0))
             .inner_margin(Margin::same(pad));
 
-        ui.dnd_drag_source(Id::new(("card_drag", &acc.account_id)), acc.account_id.clone(), |ui| {
-            frame.show(ui, |ui| {
+        frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (st_bg, st_fg) = status_colors(&acc.status, accent);
 
                 // Card Header Row
                 ui.horizontal(|ui| {
-                    paint_drag_grip(ui, Color32::from_rgb(92, 104, 126));
+                    let grip_tip = if is_en(&self.cfg.language) {
+                        "Drag to move between Paused and Active lanes"
+                    } else {
+                        "ลากเพื่อย้ายระหว่างฝั่งปิดทำงานและทำงาน"
+                    };
+                    let grip_resp = drag_grip_handle(ui, Color32::from_rgb(92, 104, 126)).on_hover_text(grip_tip);
+                    grip_resp.dnd_set_drag_payload(acc.account_id.clone());
+
                     let mut sel = self.selected_ids.contains(&acc.account_id);
                     if ui.checkbox(&mut sel, "").changed() {
                         if sel {
@@ -1432,29 +1956,86 @@ impl RainbloxApp {
                         }
                     }
 
-                    paint_avatar(ui, &acc.label, st_fg);
+                    let title_scope = ui.scope(|ui| {
+                        ui.horizontal(|ui| {
+                            paint_avatar(ui, &acc.label, st_fg);
 
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&acc.label)
-                                .strong()
-                                .size(if density == "list" { 13.5 } else { 15.0 })
-                                .color(Color32::WHITE),
-                        );
-                        if density != "list" {
-                            ui.label(
-                                RichText::new(format!("@{} | ID {}", acc.username, acc.user_id))
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                        }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&acc.label)
+                                        .strong()
+                                        .size(if density == "list" { 13.5 } else { 15.0 })
+                                        .color(Color32::WHITE),
+                                );
+                                if density != "list" {
+                                    ui.label(
+                                        RichText::new(format!("@{} | ID {}", acc.username, acc.user_id))
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                }
+                            });
+                        });
                     });
+                    let title_drag = ui
+                        .interact(
+                            title_scope.response.rect,
+                            Id::new(("card_title_drag", &acc.account_id)),
+                            egui::Sense::drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::Grab)
+                        .on_hover_text(grip_tip);
+                    title_drag.dnd_set_drag_payload(acc.account_id.clone());
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button(strings.btn_edit).on_hover_text(strings.btn_edit).clicked() {
                             *pending_edit = Some((acc.account_id.clone(), AccountModalTab::Policy));
                         }
                         status_pill(ui, status_label(&self.cfg.language, &acc.status), st_bg, st_fg, st_fg);
+
+                        let (hp_bg, hp_fg) = if acc.health_score >= 80 {
+                            (tint_dark(Color32::from_rgb(16, 20, 30), accent, 0.16), accent)
+                        } else if acc.health_score >= 50 {
+                            (Color32::from_rgb(56, 42, 16), Color32::from_rgb(251, 191, 36))
+                        } else {
+                            (Color32::from_rgb(65, 22, 24), Color32::from_rgb(248, 113, 113))
+                        };
+                        let hp_tip = if is_en(&self.cfg.language) {
+                            format!(
+                                "Health {}/100\nDisconnects: {}\nJoin Success: {}%\nRAM: {} MB",
+                                acc.health_score, acc.disconnect_count, acc.join_success_rate_pct, acc.ram_mb
+                            )
+                        } else {
+                            format!(
+                                "สุขภาพ {}/100\nหลุดทั้งหมด: {} ครั้ง\nเข้าเกมสำเร็จ: {}%\nใช้ RAM: {} MB",
+                                acc.health_score, acc.disconnect_count, acc.join_success_rate_pct, acc.ram_mb
+                            )
+                        };
+                        egui::Frame::none()
+                            .fill(hp_bg)
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(7.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("HP {}", acc.health_score)).size(10.5).strong().color(hp_fg))
+                                    .on_hover_text(hp_tip);
+                            });
+
+                        if let Some(sec) = acc.next_rejoin_in_sec {
+                            let cd_txt = if is_en(&self.cfg.language) {
+                                format!("Rejoin {sec}s")
+                            } else {
+                                format!("รีจอยน์ใน {sec}s")
+                            };
+                            badge(ui, &cd_txt, Color32::from_rgb(56, 42, 16), Color32::from_rgb(251, 191, 36));
+                        } else if let Some(rsec) = acc.next_restart_in_sec {
+                            let mins = (rsec + 59) / 60;
+                            let r_txt = if is_en(&self.cfg.language) {
+                                format!("Restart {mins}m")
+                            } else {
+                                format!("รีสตาร์ท {mins}m")
+                            };
+                            badge(ui, &r_txt, Color32::from_rgb(28, 33, 45), Color32::from_rgb(180, 192, 210));
+                        }
                     });
                 });
 
@@ -1513,7 +2094,54 @@ impl RainbloxApp {
                                 accent,
                             );
                         }
+                        if let Some(ref rect) = acc.window_rect {
+                            badge(
+                                ui,
+                                &format!("{}x{}", rect.width, rect.height),
+                                Color32::from_rgb(28, 33, 45),
+                                Color32::from_rgb(190, 204, 224),
+                            );
+                        }
                     });
+                }
+
+                // Fatal Error & Recommended Fix Box
+                if let Some(advice) = advice_for_status(&acc.status, acc.fatal_paused, &acc.last_event) {
+                    let en = is_en(&self.cfg.language);
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(46, 20, 24))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(153, 45, 45)))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(Margin::symmetric(9.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let title = if en { advice.title_en } else { advice.title_th };
+                            let cause = if en { advice.cause_en } else { advice.cause_th };
+                            ui.label(RichText::new(title).size(11.5).strong().color(Color32::from_rgb(254, 202, 202)));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(cause).size(11.0).color(Color32::from_rgb(252, 165, 165)),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for act in &advice.actions {
+                                    let lbl = if en { act.label_en } else { act.label_th };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(lbl).size(11.0).strong().color(Color32::BLACK))
+                                                .fill(Color32::from_rgb(251, 191, 36))
+                                                .rounding(Rounding::same(5.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        *pending_recovery = Some((acc.account_id.clone(), act.kind));
+                                    }
+                                }
+                            });
+                        });
                 }
 
                 // Inset Telemetry Strip
@@ -1563,12 +2191,18 @@ impl RainbloxApp {
                 // Card Actions Footer
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let rejoin_txt = if crate::i18n::is_en(&self.cfg.language) {
-                        format!("Rejoin {}x", acc.rejoin_count)
+                    let metrics_txt = if crate::i18n::is_en(&self.cfg.language) {
+                        format!(
+                            "Rejoin {}x | Disc {}x | OK {}% | {} MB",
+                            acc.rejoin_count, acc.disconnect_count, acc.join_success_rate_pct, acc.ram_mb
+                        )
                     } else {
-                        format!("รีจอยน์ {}x", acc.rejoin_count)
+                        format!(
+                            "รีจอยน์ {}x | หลุด {}x | สำเร็จ {}% | {} MB",
+                            acc.rejoin_count, acc.disconnect_count, acc.join_success_rate_pct, acc.ram_mb
+                        )
                     };
-                    ui.label(RichText::new(rejoin_txt).size(11.5).color(Color32::from_rgb(140, 150, 168)));
+                    ui.label(RichText::new(metrics_txt).size(11.0).color(Color32::from_rgb(148, 163, 184)));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(RichText::new(strings.btn_delete).size(11.5).color(Color32::from_rgb(148, 163, 184))).small()).clicked() {
@@ -1630,8 +2264,30 @@ impl RainbloxApp {
                         }
                     });
                 });
-            });
         });
+
+        if is_dragging_this {
+            if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                let (_, st_fg) = status_colors(&acc.status, accent);
+                egui::Area::new(Id::new(("drag_ghost", &acc.account_id)))
+                    .fixed_pos(pos + Vec2::new(12.0, 12.0))
+                    .order(egui::Order::Tooltip)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(24, 30, 44))
+                            .stroke(Stroke::new(1.5_f32, accent))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    paint_dot(ui, st_fg, 3.5);
+                                    ui.label(RichText::new(&acc.label).strong().size(12.5).color(Color32::WHITE));
+                                });
+                            });
+                    });
+            }
+        }
     }
 
     fn render_settings_drawer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, accent: Color32) {
@@ -1718,24 +2374,78 @@ impl RainbloxApp {
                     ui.label("Default Private Server URL / Code");
                     ui.text_edit_singleline(&mut self.cfg_draft.private_server_url);
 
-                    egui::Grid::new("rejoin_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        ui.label("Disconnect Grace (s)");
-                        ui.text_edit_singleline(&mut self.cfg_disc_grace);
-                        ui.end_row();
-                        ui.label("Teleport Grace (s)");
-                        ui.text_edit_singleline(&mut self.cfg_tp_grace);
-                        ui.end_row();
-                        ui.label("Relaunch Cooldown (s)");
-                        ui.text_edit_singleline(&mut self.cfg_cooldown);
-                        ui.end_row();
-                        ui.label("Stagger Delay (s)");
-                        ui.text_edit_singleline(&mut self.cfg_stagger);
-                        ui.end_row();
-                        ui.label("Freeze Grace (s, 0=off)");
-                        ui.text_edit_singleline(&mut self.cfg_freeze_grace);
-                        ui.end_row();
+                    let en = crate::i18n::is_en(&self.cfg.language);
+                    let lang_code = self.cfg.language.clone();
+                    let timing_row = |ui: &mut egui::Ui, label_th: &str, label_en: &str, help_key: &str, val: &mut String| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if en { label_en } else { label_th }).size(12.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(egui::TextEdit::singleline(val).desired_width(68.0));
+                            });
+                        });
+                        let tip = timing_help(&lang_code, help_key);
+                        if !tip.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tip).size(10.5).color(Color32::from_rgb(138, 150, 170)),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.add_space(3.0);
+                    };
+
+                    timing_row(ui, "รอหลังหลุด (s)", "Disconnect Grace (s)", "disconnect_grace", &mut self.cfg_disc_grace);
+                    timing_row(ui, "รอย้ายแมพ (s)", "Teleport Grace (s)", "teleport_grace", &mut self.cfg_tp_grace);
+                    timing_row(ui, "รอเข้าเซิร์ฟเวอร์ (s)", "Join Timeout (s)", "join_timeout", &mut self.cfg_join_timeout);
+                    timing_row(ui, "รอโหลดแมพ (s, 0=ปิด)", "Loading Map Timeout (s, 0=off)", "load_timeout", &mut self.cfg_load_timeout);
+                    timing_row(ui, "รอโหลดช้า _MAP_CONFIG (s, 0=ปิด)", "Loading Slow Grace (s, 0=off)", "load_stall_grace", &mut self.cfg_load_stall_grace);
+                    timing_row(ui, "รอค้างใน Tray (s)", "Tray Only Grace (s)", "tray_grace", &mut self.cfg_tray_grace);
+                    timing_row(ui, "คูลดาวน์รีจอยน์ (s)", "Relaunch Cooldown (s)", "relaunch_cooldown", &mut self.cfg_cooldown);
+                    timing_row(ui, "เว้นช่วงเปิดหลายจอ (s)", "Stagger Delay (s)", "launch_stagger", &mut self.cfg_stagger);
+                    timing_row(ui, "รอจอค้าง Not Responding (s, 0=ปิด)", "Freeze Grace (s, 0=off)", "freeze_grace", &mut self.cfg_freeze_grace);
+
+                    if ui.small_button(if en { "Reset Timing Defaults" } else { "คืนค่าเวลาแนะนำ (ค่าเริ่มต้น)" }).clicked() {
+                        let def = AppConfig::default();
+                        self.cfg_draft.disconnect_grace_sec = def.disconnect_grace_sec;
+                        self.cfg_draft.teleport_grace_sec = def.teleport_grace_sec;
+                        self.cfg_draft.join_timeout_sec = def.join_timeout_sec;
+                        self.cfg_draft.load_timeout_sec = def.load_timeout_sec;
+                        self.cfg_draft.load_stall_grace_sec = def.load_stall_grace_sec;
+                        self.cfg_draft.tray_grace_sec = def.tray_grace_sec;
+                        self.cfg_draft.relaunch_cooldown_sec = def.relaunch_cooldown_sec;
+                        self.cfg_draft.launch_stagger_sec = def.launch_stagger_sec;
+                        self.cfg_draft.freeze_grace_sec = def.freeze_grace_sec;
+                        self.sync_draft_numbers();
+                        self.push_toast("Reset timing fields to recommended defaults (click Save to apply)", false);
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new(if en {
+                        "Safe Mode & Concurrency Guard"
+                    } else {
+                        "Safe Mode: ป้องกันเปิดหลายจอเกินกำลังเครื่อง"
+                    }).strong());
+                    ui.checkbox(
+                        &mut self.cfg_draft.safe_mode_enabled,
+                        if en {
+                            "Enable Safe Mode (warn on low RAM & cap concurrent sessions)"
+                        } else {
+                            "เปิดใช้ Safe Mode (เตือนทรัพยากรไม่พอและจำกัดจำนวนเปิดพร้อมกัน)"
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(if en { "Max Concurrent:" } else { "จำกัดเปิดพร้อมกันสูงสุด:" });
+                        ui.add(egui::DragValue::new(&mut self.cfg_draft.safe_mode_max_concurrent).range(1..=32).suffix(" จอ"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(if en { "Min Free RAM:" } else { "RAM สำรองขั้นต่ำ:" });
+                        ui.add(egui::DragValue::new(&mut self.cfg_draft.safe_mode_min_free_ram_mb).range(256..=32768).suffix(" MB"));
+                        ui.label(if en { "Est/Acc:" } else { "RAM/จอ:" });
+                        ui.add(egui::DragValue::new(&mut self.cfg_draft.safe_mode_est_ram_per_account_mb).range(150..=4096).suffix(" MB"));
                     });
 
+                    ui.separator();
                     ui.checkbox(&mut self.cfg_draft.require_internet, "Require Internet Check");
                     ui.checkbox(&mut self.cfg_draft.auto_start_watchdog, "Auto-Start Watchdog on Open");
                     ui.checkbox(&mut self.cfg_draft.enable_multi_instance, "Enable Multi-Instance Lock");
@@ -1750,6 +2460,18 @@ impl RainbloxApp {
                             if let Ok(v) = self.cfg_tp_grace.trim().parse::<u64>() {
                                 self.cfg_draft.teleport_grace_sec = v.max(1);
                             }
+                            if let Ok(v) = self.cfg_join_timeout.trim().parse::<u64>() {
+                                self.cfg_draft.join_timeout_sec = v.clamp(15, 1800);
+                            }
+                            if let Ok(v) = self.cfg_load_timeout.trim().parse::<u64>() {
+                                self.cfg_draft.load_timeout_sec = if v == 0 { 0 } else { v.clamp(15, 1800) };
+                            }
+                            if let Ok(v) = self.cfg_load_stall_grace.trim().parse::<u64>() {
+                                self.cfg_draft.load_stall_grace_sec = if v == 0 { 0 } else { v.clamp(5, 1800) };
+                            }
+                            if let Ok(v) = self.cfg_tray_grace.trim().parse::<u64>() {
+                                self.cfg_draft.tray_grace_sec = v.clamp(1, 300);
+                            }
                             if let Ok(v) = self.cfg_cooldown.trim().parse::<u64>() {
                                 self.cfg_draft.relaunch_cooldown_sec = v.max(1);
                             }
@@ -1763,15 +2485,8 @@ impl RainbloxApp {
                             self.push_toast("Saved Watchdog settings", false);
                         }
                         if ui.button(strings.rejoin_all).clicked() {
-                            let ctrl = Arc::clone(&self.ctrl);
-                            let tx = self.tx.clone();
-                            let c = ctx.clone();
-                            thread::spawn(move || {
-                                let n = ctrl.rejoin_all_now();
-                                let _ = tx.send(BgEvent::Snapshot(ctrl.snapshot()));
-                                let _ = tx.send(BgEvent::Toast(format!("Rejoining {n} accounts"), false));
-                                c.request_repaint();
-                            });
+                            let enabled_cnt = self.snapshot.accounts.iter().filter(|a| a.enabled).count();
+                            self.trigger_safe_mode_or_run(ctx, enabled_cnt, SafeModePendingAction::RejoinAll);
                         }
                         if ui.button(strings.run_admin).clicked() {
                             match relaunch_as_admin() {
@@ -1894,59 +2609,24 @@ impl RainbloxApp {
                             ui.label("H:");
                             ui.add(egui::DragValue::new(&mut self.cfg_draft.window_height).range(240..=2160));
                         });
-                    } else {
-                        // Live 16:9 Monitor Preview showing account slots inside each snap zone
-                        paint_snap_monitor_preview(
-                            ui,
-                            &self.cfg_draft.window_layout_mode,
-                            self.cfg_draft.window_gap_px,
-                            &self.snapshot.accounts,
-                            accent,
-                        );
                     }
+                    let (mon_w, mon_h) = self
+                        .monitors
+                        .get(self.cfg_draft.window_monitor)
+                        .map(|m| (m.width, m.height))
+                        .unwrap_or((1920, 1080));
+                    paint_snap_monitor_preview(
+                        ui,
+                        &self.cfg_draft.window_layout_mode,
+                        self.cfg_draft.window_gap_px,
+                        mon_w,
+                        mon_h,
+                        &self.snapshot.accounts,
+                        &self.window_rect_drafts,
+                        accent,
+                    );
 
-                    // Per-Account Zone Assignment (#1..#6 or Auto)
-                    if !self.snapshot.accounts.is_empty() {
-                        ui.add_space(4.0);
-                        let zone_hdr = if crate::i18n::is_en(&self.cfg.language) {
-                            "Zone Assignment per Account"
-                        } else {
-                            "เลือกตำแหน่งจอให้แต่ละไอดี"
-                        };
-                        ui.label(RichText::new(zone_hdr).size(12.0).strong().color(Color32::from_rgb(203, 213, 225)));
-                        let mut changed_slot: Option<(String, Option<usize>)> = None;
-                        for acc in &self.snapshot.accounts {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&acc.label).size(12.0).color(Color32::from_rgb(226, 232, 240)));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let mut cur_slot = acc.window_slot;
-                                    let lbl = cur_slot
-                                        .map(|s| format!("Zone #{s}"))
-                                        .unwrap_or_else(|| "Auto".to_string());
-                                    egui::ComboBox::from_id_salt(("zone_pick", &acc.account_id))
-                                        .selected_text(lbl)
-                                        .width(96.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut cur_slot, None, "Auto");
-                                            for z in 1..=6usize {
-                                                ui.selectable_value(&mut cur_slot, Some(z), format!("Zone #{z}"));
-                                            }
-                                        });
-                                    if cur_slot != acc.window_slot {
-                                        changed_slot = Some((acc.account_id.clone(), cur_slot));
-                                    }
-                                });
-                            });
-                        }
-                        if let Some((aid, new_slot)) = changed_slot {
-                            let mut list = self.store.load();
-                            if let Some(a) = list.iter_mut().find(|a| a.account_id == aid) {
-                                a.window_slot = new_slot;
-                            }
-                            let _ = self.store.save(&list);
-                            self.snapshot = self.ctrl.reload_accounts_from_store();
-                        }
-                    }
+                    self.render_account_window_layout_editor(ui, ctx, accent);
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2324,6 +3004,9 @@ impl RainbloxApp {
                             self.wizard = WizardState::from_config(&self.cfg);
                             self.wizard.open = true;
                         }
+                        if ui.button(if en { "Encrypted Backup / Restore" } else { "Backup / Restore เข้ารหัส" }).clicked() {
+                            self.backup_modal_open = true;
+                        }
                         if ui.button(strings.export_cfg).clicked() {
                             if let Ok(json_str) = export_config_json(&self.cfg) {
                                 if let Some(path) = rfd::FileDialog::new()
@@ -2342,10 +3025,34 @@ impl RainbloxApp {
                                 .add_filter("JSON", &["json"])
                                 .pick_file()
                             {
-                                match fs::read_to_string(&path).and_then(|raw| import_config_json(&raw).map_err(std::io::Error::other)) {
-                                    Ok(imported) => {
-                                        self.persist_config(ctx, imported);
-                                        self.push_toast("Imported config JSON", false);
+                                match fs::read_to_string(&path) {
+                                    Ok(raw) => {
+                                        let mut report = validate_raw_import_file(&raw);
+                                        let fname = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| "config.json".to_string());
+                                        if report.is_allowed() {
+                                            match import_config_json(&raw) {
+                                                Ok(imported) => {
+                                                    report.merge(validate_config_safety(&imported));
+                                                    self.pending_import_review = Some(PendingImportReview {
+                                                        filename: fname,
+                                                        payload: ImportPayload::ConfigOnly(imported),
+                                                        report,
+                                                    });
+                                                    self.backup_modal_open = true;
+                                                }
+                                                Err(e) => self.push_toast(e, true),
+                                            }
+                                        } else {
+                                            self.pending_import_review = Some(PendingImportReview {
+                                                filename: fname,
+                                                payload: ImportPayload::ConfigOnly(self.cfg.clone()),
+                                                report,
+                                            });
+                                            self.backup_modal_open = true;
+                                        }
                                     }
                                     Err(e) => self.push_toast(e.to_string(), true),
                                 }
@@ -2354,8 +3061,61 @@ impl RainbloxApp {
                     });
                 }
                 SettingsTab::Alerts => {
+                    let en = is_en(&self.cfg.language);
                     ui.label("Discord Webhook URL");
                     ui.text_edit_singleline(&mut self.cfg_draft.discord_webhook_url);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(if en {
+                            "Granular Event Triggers"
+                        } else {
+                            "เลือกเหตุการณ์ที่จะส่งแจ้งเตือนเข้า Discord"
+                        })
+                        .strong(),
+                    );
+                    ui.checkbox(
+                        &mut self.cfg_draft.discord_alerts.notify_on_join_success,
+                        if en {
+                            "Joined Game Successfully (IN_GAME)"
+                        } else {
+                            "แจ้งเมื่อเข้าเกมสำเร็จ (IN_GAME)"
+                        },
+                    );
+                    ui.checkbox(
+                        &mut self.cfg_draft.discord_alerts.notify_on_rejoin,
+                        if en {
+                            "Every Rejoin / Relaunch"
+                        } else {
+                            "แจ้งทุกครั้งที่มีการรีจอยน์ (Rejoin)"
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut self.cfg_draft.discord_alerts.notify_on_rejoin_threshold,
+                            if en { "Alert when rejoins exceed" } else { "แจ้งเตือนเมื่อรีจอยน์เกิน" },
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.cfg_draft.discord_alerts.rejoin_threshold_count)
+                                .range(1..=100)
+                                .suffix(if en { " times" } else { " ครั้ง" }),
+                        );
+                    });
+                    ui.checkbox(
+                        &mut self.cfg_draft.discord_alerts.notify_on_fatal_error,
+                        if en {
+                            "Fatal Error / Auto-Paused (Auth, 280, Ban, Max Retries)"
+                        } else {
+                            "แจ้งเมื่อหยุดเพราะ Error ร้ายแรง (Cookie หมดอายุ, 280, แบน, ครบโควตา)"
+                        },
+                    );
+                    ui.checkbox(
+                        &mut self.cfg_draft.discord_alerts.notify_on_safe_mode_limit,
+                        if en {
+                            "Safe Mode Concurrency Cap Reached"
+                        } else {
+                            "แจ้งเมื่อ Safe Mode ชะลอคิวเปิดจอเกินลิมิต"
+                        },
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button(strings.test_webhook).clicked() {
@@ -2381,11 +3141,14 @@ impl RainbloxApp {
                         }
                         if ui.add(primary_btn(strings.save)).clicked() {
                             self.persist_config(ctx, self.cfg_draft.clone());
-                            self.push_toast("Saved Discord webhook", false);
+                            self.push_toast("Saved Discord alert settings", false);
                         }
                     });
                 }
                 SettingsTab::Logs => {
+                    self.render_daily_report_section(ui, accent);
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         let filter_lbl = if self.log_filter_account.is_empty() {
                             if crate::i18n::is_en(&self.cfg.language) {
@@ -2634,24 +3397,40 @@ impl RainbloxApp {
                                 ui.end_row();
                             }
                             ui.label("Disconnect Grace (s):");
-                            ui.text_edit_singleline(&mut self.acc_modal.disc_grace);
+                            ui.text_edit_singleline(&mut self.acc_modal.disc_grace)
+                                .on_hover_text(timing_help(&self.cfg.language, "disconnect_grace"));
                             ui.end_row();
                             ui.label("Teleport Grace (s):");
-                            ui.text_edit_singleline(&mut self.acc_modal.tp_grace);
+                            ui.text_edit_singleline(&mut self.acc_modal.tp_grace)
+                                .on_hover_text(timing_help(&self.cfg.language, "teleport_grace"));
                             ui.end_row();
                             ui.label("Cooldown (s):");
-                            ui.text_edit_singleline(&mut self.acc_modal.cooldown);
+                            ui.text_edit_singleline(&mut self.acc_modal.cooldown)
+                                .on_hover_text(timing_help(&self.cfg.language, "relaunch_cooldown"));
                             ui.end_row();
                             ui.label("Join Timeout (s):");
-                            ui.text_edit_singleline(&mut self.acc_modal.join_timeout);
+                            ui.text_edit_singleline(&mut self.acc_modal.join_timeout)
+                                .on_hover_text(timing_help(&self.cfg.language, "join_timeout"));
                             ui.end_row();
                             ui.label("Max Retries (0=unlim):");
-                            ui.text_edit_singleline(&mut self.acc_modal.max_retries);
+                            ui.text_edit_singleline(&mut self.acc_modal.max_retries)
+                                .on_hover_text(timing_help(&self.cfg.language, "max_retries"));
                             ui.end_row();
                             ui.label("Periodic Restart (min):");
-                            ui.text_edit_singleline(&mut self.acc_modal.periodic_min);
+                            ui.text_edit_singleline(&mut self.acc_modal.periodic_min)
+                                .on_hover_text(timing_help(&self.cfg.language, "periodic_restart"));
                             ui.end_row();
                         });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(if is_en(&self.cfg.language) {
+                                "Tip: Leave grace/cooldown/timeout blank to inherit global settings. Hover any field for guidance."
+                            } else {
+                                "คำแนะนำ: เว้นว่างช่อง grace/cooldown/timeout เพื่อใช้ค่าหลักของระบบ (ชี้เมาส์บนช่องกรอกเพื่อดูคำอธิบายภาษาไทย)"
+                            })
+                            .size(11.0)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
 
                         if self.acc_modal.editing_id.is_some() {
                             ui.add_space(8.0);
@@ -3039,18 +3818,27 @@ fn paint_brand_emblem(ui: &mut egui::Ui, accent: Color32) {
     );
 }
 
-fn paint_drag_grip(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), egui::Sense::hover());
+fn drag_grip_handle(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(18.0, 28.0), egui::Sense::drag());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        if resp.hovered() || resp.dragged() {
+            p.rect_filled(rect, Rounding::same(5.0), Color32::from_rgb(32, 39, 54));
+        }
+        let dot_color = if resp.hovered() || resp.dragged() {
+            Color32::from_rgb(176, 188, 210)
+        } else {
+            color
+        };
         let cx = rect.center().x;
         let cy = rect.center().y;
         for row in [-4.0_f32, 0.0, 4.0] {
             for col in [-2.2_f32, 2.2] {
-                p.circle_filled(egui::pos2(cx + col, cy + row), 1.25, color);
+                p.circle_filled(egui::pos2(cx + col, cy + row), 1.25, dot_color);
             }
         }
     }
+    resp.on_hover_cursor(egui::CursorIcon::Grab)
 }
 
 fn paint_search_icon(ui: &mut egui::Ui, color: Color32) {
@@ -3169,7 +3957,10 @@ fn paint_snap_monitor_preview(
     ui: &mut egui::Ui,
     mode_id: &str,
     gap_px: i32,
+    mon_w: i32,
+    mon_h: i32,
     accounts: &[AccountSnapshot],
+    rect_drafts: &HashMap<String, Option<AccountWindowRect>>,
     accent: Color32,
 ) {
     let w = ui.available_width().clamp(260.0, 390.0);
@@ -3187,64 +3978,120 @@ fn paint_snap_monitor_preview(
     );
     let inner = rect.shrink(6.0);
 
-    // Map 0-based zone index -> account label (explicit zone first, then Auto accounts)
-    let mut zone_labels: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-    let mut used = HashSet::new();
+    // Separate custom per-account rects vs auto/snap-zone accounts
     let mut ordered_accs: Vec<&AccountSnapshot> = accounts.iter().filter(|a| a.enabled).collect();
     if ordered_accs.is_empty() {
         ordered_accs = accounts.iter().collect();
     }
+    let mut custom_entries: Vec<(&AccountSnapshot, AccountWindowRect)> = Vec::new();
+    let mut snap_accs: Vec<&AccountSnapshot> = Vec::new();
     for acc in &ordered_accs {
-        if let Some(s) = acc.window_slot {
-            let z = s.saturating_sub(1);
-            used.insert(z);
-            zone_labels.entry(z).or_insert_with(|| acc.label.clone());
-        }
-    }
-    let mut next_auto = 0usize;
-    for acc in &ordered_accs {
-        if acc.window_slot.is_none() {
-            while used.contains(&next_auto) {
-                next_auto += 1;
-            }
-            used.insert(next_auto);
-            zone_labels.insert(next_auto, acc.label.clone());
-            next_auto += 1;
+        let r_opt = rect_drafts
+            .get(&acc.account_id)
+            .cloned()
+            .unwrap_or_else(|| acc.window_rect.clone());
+        if let Some(r) = r_opt {
+            custom_entries.push((acc, r));
+        } else {
+            snap_accs.push(acc);
         }
     }
 
-    let zones = snap_zone_normalized_rects(mode_id, ordered_accs.len().max(2));
-    let vgap = (gap_px as f32 * 0.25).clamp(1.5, 6.0);
-    for (idx, (zx, zy, zw, zh)) in zones.into_iter().enumerate() {
-        let zr = egui::Rect::from_min_max(
-            egui::pos2(inner.left() + zx * inner.width() + vgap, inner.top() + zy * inner.height() + vgap),
-            egui::pos2(inner.left() + (zx + zw) * inner.width() - vgap, inner.top() + (zy + zh) * inner.height() - vgap),
-        );
-        let assigned = zone_labels.get(&idx);
-        let fill = if assigned.is_some() {
-            tint_dark(Color32::from_rgb(16, 22, 34), accent, 0.20)
-        } else {
-            Color32::from_rgb(20, 24, 34)
-        };
-        let stroke = Stroke::new(
-            1.0_f32,
-            if assigned.is_some() {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)
+    // Draw snap zones for accounts without custom rect
+    if mode_id != "custom_size" {
+        let mut zone_labels: HashMap<usize, String> = HashMap::new();
+        let mut used = HashSet::new();
+        for acc in &snap_accs {
+            if let Some(s) = acc.window_slot {
+                let z = s.saturating_sub(1);
+                used.insert(z);
+                zone_labels.entry(z).or_insert_with(|| acc.label.clone());
+            }
+        }
+        let mut next_auto = 0usize;
+        for acc in &snap_accs {
+            if acc.window_slot.is_none() {
+                while used.contains(&next_auto) {
+                    next_auto += 1;
+                }
+                used.insert(next_auto);
+                zone_labels.insert(next_auto, acc.label.clone());
+                next_auto += 1;
+            }
+        }
+
+        let zones = snap_zone_normalized_rects(mode_id, snap_accs.len().max(2));
+        let vgap = (gap_px as f32 * 0.25).clamp(1.5, 6.0);
+        for (idx, (zx, zy, zw, zh)) in zones.into_iter().enumerate() {
+            let zr = egui::Rect::from_min_max(
+                egui::pos2(inner.left() + zx * inner.width() + vgap, inner.top() + zy * inner.height() + vgap),
+                egui::pos2(inner.left() + (zx + zw) * inner.width() - vgap, inner.top() + (zy + zh) * inner.height() - vgap),
+            );
+            let assigned = zone_labels.get(&idx);
+            let fill = if assigned.is_some() {
+                tint_dark(Color32::from_rgb(16, 22, 34), accent, 0.20)
             } else {
-                Color32::from_rgb(46, 54, 72)
-            },
-        );
-        p.rect(zr, Rounding::same(4.0), fill, stroke);
-        let title = match assigned {
-            Some(lbl) => format!("#{} {}", idx + 1, lbl),
-            None => format!("#{}", idx + 1),
+                Color32::from_rgb(20, 24, 34)
+            };
+            let stroke = Stroke::new(
+                1.0_f32,
+                if assigned.is_some() {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)
+                } else {
+                    Color32::from_rgb(46, 54, 72)
+                },
+            );
+            p.rect(zr, Rounding::same(4.0), fill, stroke);
+            let title = match assigned {
+                Some(lbl) => format!("#{} {}", idx + 1, lbl),
+                None => format!("#{}", idx + 1),
+            };
+            p.with_clip_rect(zr.shrink(2.0)).text(
+                zr.center(),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::new(10.0, FontFamily::Proportional),
+                if assigned.is_some() { Color32::WHITE } else { Color32::from_rgb(120, 132, 152) },
+            );
+        }
+    }
+
+    // Draw custom per-account rects overlaid with amber/cyan highlights (and detect overlaps)
+    let mw = mon_w.max(320) as f32;
+    let mh = mon_h.max(240) as f32;
+    let mut custom_screen_rects: Vec<egui::Rect> = Vec::with_capacity(custom_entries.len());
+    for (_, r) in &custom_entries {
+        let nx = (r.x.max(0) as f32 / mw).clamp(0.0, 0.95);
+        let ny = (r.y.max(0) as f32 / mh).clamp(0.0, 0.95);
+        let nw = (r.width.max(100) as f32 / mw).clamp(0.08, 1.0 - nx);
+        let nh = (r.height.max(100) as f32 / mh).clamp(0.08, 1.0 - ny);
+        custom_screen_rects.push(egui::Rect::from_min_max(
+            egui::pos2(inner.left() + nx * inner.width(), inner.top() + ny * inner.height()),
+            egui::pos2(inner.left() + (nx + nw) * inner.width(), inner.top() + (ny + nh) * inner.height()),
+        ));
+    }
+    for (i, ((acc, r), cr)) in custom_entries.iter().zip(custom_screen_rects.iter()).enumerate() {
+        let overlaps = custom_screen_rects
+            .iter()
+            .enumerate()
+            .any(|(j, other)| i != j && cr.intersects(*other));
+        let fill = if overlaps {
+            Color32::from_rgba_unmultiplied(245, 158, 11, 70)
+        } else {
+            Color32::from_rgba_unmultiplied(56, 189, 248, 70)
         };
-        p.with_clip_rect(zr.shrink(2.0)).text(
-            zr.center(),
+        let border_col = if overlaps {
+            Color32::from_rgb(251, 191, 36)
+        } else {
+            Color32::from_rgb(56, 189, 248)
+        };
+        p.rect(*cr, Rounding::same(4.0), fill, Stroke::new(1.5_f32, border_col));
+        p.with_clip_rect(cr.shrink(2.0)).text(
+            cr.center(),
             egui::Align2::CENTER_CENTER,
-            title,
-            egui::FontId::new(10.5, FontFamily::Proportional),
-            if assigned.is_some() { Color32::WHITE } else { Color32::from_rgb(120, 132, 152) },
+            format!("{}\n{}x{}", acc.label, r.width, r.height),
+            egui::FontId::new(9.5, FontFamily::Proportional),
+            Color32::WHITE,
         );
     }
 }
@@ -3495,8 +4342,10 @@ fn categorize(status: &str, pid: Option<u32>) -> &'static str {
         "AUTH_ERROR",
         "OUTDATED_CLIENT",
         "ACCOUNT_RESTRICTED",
+        "MAX_RETRIES",
         "RATE_LIMITED",
         "TRAY_ONLY",
+        "ERROR_DIALOG",
         "OFFLINE",
         "COOLDOWN",
     ];
@@ -3520,10 +4369,11 @@ fn status_colors(status: &str, accent: Color32) -> (Color32, Color32) {
             (Color32::from_rgb(56, 42, 16), Color32::from_rgb(251, 191, 36))
         }
         "DISCONNECTED" | "NOT_RUNNING" | "FROZEN" | "AUTH_ERROR" | "NEED_ADMIN" | "TRAY_ONLY"
-        | "HOME_APP" | "OUTDATED_CLIENT" | "ACCOUNT_RESTRICTED" => {
+        | "ERROR_DIALOG" | "HOME_APP" | "OUTDATED_CLIENT" | "ACCOUNT_RESTRICTED"
+        | "MAX_RETRIES" => {
             (Color32::from_rgb(65, 22, 24), Color32::from_rgb(248, 113, 113))
         }
-        "OFFLINE" | "COOLDOWN" | "RATE_LIMITED" => {
+        "OFFLINE" | "COOLDOWN" | "RATE_LIMITED" | "PAUSED_ALL" => {
             (Color32::from_rgb(55, 42, 18), Color32::from_rgb(251, 191, 36))
         }
         _ => (Color32::from_rgb(35, 39, 49), Color32::LIGHT_GRAY),

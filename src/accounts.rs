@@ -45,6 +45,37 @@ where
     Ok(None)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccountWindowRect {
+    pub monitor: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for AccountWindowRect {
+    fn default() -> Self {
+        Self {
+            monitor: 0,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }
+    }
+}
+
+impl AccountWindowRect {
+    pub fn normalize(&mut self) {
+        self.width = self.width.clamp(320, 7680);
+        self.height = self.height.clamp(240, 4320);
+        self.x = self.x.clamp(-7680, 7680);
+        self.y = self.y.clamp(-4320, 4320);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountProfile {
@@ -76,6 +107,8 @@ pub struct AccountProfile {
     pub group_tag: String,
     #[serde(default)]
     pub window_slot: Option<usize>,
+    #[serde(default)]
+    pub window_rect: Option<AccountWindowRect>,
 }
 
 impl Default for AccountProfile {
@@ -102,6 +135,7 @@ impl Default for AccountProfile {
             periodic_restart_min: 0,
             group_tag: String::new(),
             window_slot: None,
+            window_rect: None,
         }
     }
 }
@@ -150,6 +184,9 @@ impl AccountProfile {
         self.job_id = self.job_id.trim().to_string();
         self.group_tag = self.group_tag.trim().to_string();
         self.window_slot = self.window_slot.filter(|s| (1..=16).contains(s));
+        if let Some(ref mut r) = self.window_rect {
+            r.normalize();
+        }
     }
 }
 

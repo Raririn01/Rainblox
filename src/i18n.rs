@@ -1,3 +1,37 @@
+pub fn timing_help(lang: &str, key: &str) -> &'static str {
+    if is_en(lang) {
+        match key {
+            "disconnect_grace" => "Wait time after disconnect before relaunching (Rec: 10-15s). Too low may interrupt brief lag.",
+            "teleport_grace" => "Max wait while moving between sub-places/lobbies before treating as stuck (Rec: 20-35s).",
+            "join_timeout" => "Max wait to connect to server after launch (Rec: 60-90s). Increase for slow PCs.",
+            "load_timeout" => "Max wait for map/character load after joining (Rec: 45-90s, 0=off).",
+            "load_stall_grace" => "Grace time when _MAP_CONFIG / UI stalls infinitely before force-relaunch (Rec: 30-45s, 0=off).",
+            "tray_grace" => "Wait time if Roblox stays hidden in system tray with no window (Rec: 5-10s).",
+            "relaunch_cooldown" => "Minimum pause between relaunches for the same account (Rec: 35-60s). Prevents HTTP 429.",
+            "launch_stagger" => "Delay between launching consecutive accounts (Rec: 6-12s). Reduces CPU & rate-limit spikes.",
+            "freeze_grace" => "Wait time when window stops responding before restarting (Rec: 15-30s, 0=off).",
+            "max_retries" => "Auto-pause account after N consecutive failed launches (0 = unlimited).",
+            "periodic_restart" => "Optional scheduled rejoin every N minutes to clear Roblox memory leaks (0 = off).",
+            _ => "",
+        }
+    } else {
+        match key {
+            "disconnect_grace" => "หน่วงเวลาก่อนเปิดใหม่หลังหลุด (แนะนำ 10-15s) — ตั้งน้อยเกินไปอาจรีบปิดตอนเน็ตกระตุกสั้นๆ",
+            "teleport_grace" => "เวลารอระหว่างย้ายแมพ/ล็อบบี้ ก่อนถือว่าค้าง (แนะนำ 20-35s) — เกมย้ายเซิร์ฟบ่อยควรตั้ง 25s+",
+            "join_timeout" => "เวลารอเชื่อมต่อเซิร์ฟเวอร์ตั้งแต่เปิดจอ (แนะนำ 60-90s) — เครื่องช้าหรือเน็ตช้าให้เพิ่มค่า",
+            "load_timeout" => "เวลารอโหลดแมพ/ตัวละครหลังเข้าเซิร์ฟ (แนะนำ 45-90s, 0=ปิด) — ตั้งน้อยไปอาจรีสตาร์ทก่อนโหลดเสร็จ",
+            "load_stall_grace" => "เวลารอเมื่อแมพโหลดค้าง _MAP_CONFIG / UI ก่อนสั่งรีจอยน์ (แนะนำ 30-45s, 0=ปิด)",
+            "tray_grace" => "เวลารอหากโปรเซส Roblox ค้างใน Tray ไม่มีหน้าต่างเกม (แนะนำ 5-10s)",
+            "relaunch_cooldown" => "ระยะพักขั้นต่ำก่อนรีจอยน์ซ้ำในบัญชีเดิม (แนะนำ 35-60s) — ป้องกันโดน Roblox ลิมิต 429",
+            "launch_stagger" => "เว้นช่วงห่างก่อนเปิดบัญชีถัดไป (แนะนำ 6-12s) — ลดภาระ CPU และกันติดลิมิต API",
+            "freeze_grace" => "เวลารอเมื่อหน้าต่าง Not Responding ก่อนปิดเปิดใหม่ (แนะนำ 15-30s, 0=ปิด)",
+            "max_retries" => "หยุดพักบัญชีอัตโนมัติหากรีจอยน์พลาดติดกันครบจำนวน (0 = ไม่จำกัด)",
+            "periodic_restart" => "ตั้งเวลารีจอยน์ใหม่อัตโนมัติทุกๆ กี่นาที เพื่อล้างแรมค้างสะสม (0 = ปิด)",
+            _ => "",
+        }
+    }
+}
+
 pub fn is_en(lang: &str) -> bool {
     lang.eq_ignore_ascii_case("en")
 }
@@ -12,6 +46,7 @@ pub fn status_label(lang: &str, code: &str) -> &'static str {
             "QUEUED" => "Queued",
             "COOLDOWN" => "Cooldown",
             "TRAY_ONLY" => "Tray Only",
+            "ERROR_DIALOG" => "Error Popup",
             "DISCONNECTED" => "Disconnected",
             "HOME_APP" => "Home App",
             "NOT_RUNNING" => "Closed / Crashed",
@@ -20,6 +55,8 @@ pub fn status_label(lang: &str, code: &str) -> &'static str {
             "AUTH_ERROR" => "Cookie Expired",
             "OUTDATED_CLIENT" => "Roblox Outdated (280)",
             "ACCOUNT_RESTRICTED" => "Account Restricted",
+            "MAX_RETRIES" => "Max Retries",
+            "PAUSED_ALL" => "Paused All",
             "RATE_LIMITED" => "Rate Limited (429)",
             "OFFLINE" => "Offline",
             "STOPPED" => "Idle",
@@ -38,6 +75,7 @@ pub fn status_label(lang: &str, code: &str) -> &'static str {
             "QUEUED" => "รอคิวเปิด",
             "COOLDOWN" => "รอคูลดาวน์",
             "TRAY_ONLY" => "ค้างใน Tray",
+            "ERROR_DIALOG" => "เด้งหน้าต่าง Error",
             "DISCONNECTED" => "หลุดการเชื่อมต่อ",
             "HOME_APP" => "ค้างหน้า Home",
             "NOT_RUNNING" => "เกมปิด / แครช",
@@ -46,6 +84,8 @@ pub fn status_label(lang: &str, code: &str) -> &'static str {
             "AUTH_ERROR" => "Cookie หมดอายุ",
             "OUTDATED_CLIENT" => "Roblox ล้าสมัย (280)",
             "ACCOUNT_RESTRICTED" => "บัญชีถูกจำกัด/แบน",
+            "MAX_RETRIES" => "ลองใหม่ครบโควตา",
+            "PAUSED_ALL" => "พักทั้งหมด",
             "RATE_LIMITED" => "ติดลิมิต 429 (รอสักครู่)",
             "OFFLINE" => "ไม่มีอินเทอร์เน็ต",
             "STOPPED" => "ว่าง",

@@ -10,6 +10,31 @@ use url::Url;
 pub const DEFAULT_PLACE_ID: &str = "8304191830";
 pub const DEFAULT_UNIVERSE_ID: &str = "3183403065";
 pub const DEFAULT_GAME_NAME: &str = "Anime Adventures";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DiscordAlertRules {
+    pub notify_on_join_success: bool,
+    pub notify_on_rejoin: bool,
+    pub notify_on_rejoin_threshold: bool,
+    pub rejoin_threshold_count: u32,
+    pub notify_on_fatal_error: bool,
+    pub notify_on_safe_mode_limit: bool,
+}
+
+impl Default for DiscordAlertRules {
+    fn default() -> Self {
+        Self {
+            notify_on_join_success: false,
+            notify_on_rejoin: true,
+            notify_on_rejoin_threshold: true,
+            rejoin_threshold_count: 3,
+            notify_on_fatal_error: true,
+            notify_on_safe_mode_limit: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -69,6 +94,9 @@ fn default_join_timeout() -> u64 {
 fn default_load_timeout() -> u64 {
     65
 }
+fn default_load_stall_grace() -> u64 {
+    35
+}
 fn default_cooldown() -> u64 {
     45
 }
@@ -108,6 +136,15 @@ fn default_eco_cpu_mode() -> String {
 fn default_ram_trim_interval() -> u64 {
     60
 }
+fn default_safe_max_concurrent() -> usize {
+    4
+}
+fn default_safe_min_free_ram_mb() -> u64 {
+    2048
+}
+fn default_safe_est_ram_per_account_mb() -> u64 {
+    700
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -131,6 +168,8 @@ pub struct AppConfig {
     pub join_timeout_sec: u64,
     #[serde(default = "default_load_timeout")]
     pub load_timeout_sec: u64,
+    #[serde(default = "default_load_stall_grace")]
+    pub load_stall_grace_sec: u64,
     #[serde(default = "default_cooldown")]
     pub relaunch_cooldown_sec: u64,
     #[serde(default = "default_freeze_grace")]
@@ -174,6 +213,20 @@ pub struct AppConfig {
     #[serde(default = "default_ram_trim_interval")]
     pub ram_trim_interval_sec: u64,
     pub discord_webhook_url: String,
+    #[serde(default)]
+    pub discord_alerts: DiscordAlertRules,
+    #[serde(default = "default_true")]
+    pub safe_mode_enabled: bool,
+    #[serde(default = "default_safe_max_concurrent")]
+    pub safe_mode_max_concurrent: usize,
+    #[serde(default = "default_safe_min_free_ram_mb")]
+    pub safe_mode_min_free_ram_mb: u64,
+    #[serde(default = "default_safe_est_ram_per_account_mb")]
+    pub safe_mode_est_ram_per_account_mb: u64,
+    #[serde(default)]
+    pub active_workspace: String,
+    #[serde(default)]
+    pub last_seen_version: String,
     #[serde(default = "default_game_presets")]
     pub game_presets: Vec<GamePreset>,
 }
@@ -191,6 +244,7 @@ impl Default for AppConfig {
             tray_grace_sec: 6,
             join_timeout_sec: 70,
             load_timeout_sec: 65,
+            load_stall_grace_sec: 35,
             relaunch_cooldown_sec: 45,
             freeze_grace_sec: 20,
             require_internet: true,
@@ -215,6 +269,13 @@ impl Default for AppConfig {
             ram_trim_enabled: false,
             ram_trim_interval_sec: 60,
             discord_webhook_url: String::new(),
+            discord_alerts: DiscordAlertRules::default(),
+            safe_mode_enabled: true,
+            safe_mode_max_concurrent: 4,
+            safe_mode_min_free_ram_mb: 2048,
+            safe_mode_est_ram_per_account_mb: 700,
+            active_workspace: String::new(),
+            last_seen_version: String::new(),
             game_presets: default_game_presets(),
         }
     }
@@ -297,6 +358,18 @@ pub fn normalize_config(mut cfg: AppConfig) -> AppConfig {
     ) {
         cfg.window_layout_mode = "grid".to_string();
     }
+    cfg.tray_grace_sec = cfg.tray_grace_sec.clamp(1, 300);
+    cfg.join_timeout_sec = cfg.join_timeout_sec.clamp(15, 1800);
+    cfg.load_timeout_sec = if cfg.load_timeout_sec == 0 {
+        0
+    } else {
+        cfg.load_timeout_sec.clamp(15, 1800)
+    };
+    cfg.load_stall_grace_sec = if cfg.load_stall_grace_sec == 0 {
+        0
+    } else {
+        cfg.load_stall_grace_sec.clamp(5, 1800)
+    };
     cfg.freeze_grace_sec = cfg.freeze_grace_sec.min(600);
     cfg.window_width = cfg.window_width.clamp(320, 7680);
     cfg.window_height = cfg.window_height.clamp(240, 4320);
@@ -310,6 +383,14 @@ pub fn normalize_config(mut cfg: AppConfig) -> AppConfig {
         cfg.eco_cpu_mode = "off".to_string();
     }
     cfg.ram_trim_interval_sec = cfg.ram_trim_interval_sec.clamp(15, 600);
+    cfg.discord_alerts.rejoin_threshold_count =
+        cfg.discord_alerts.rejoin_threshold_count.clamp(1, 100);
+    cfg.safe_mode_max_concurrent = cfg.safe_mode_max_concurrent.clamp(1, 32);
+    cfg.safe_mode_min_free_ram_mb = cfg.safe_mode_min_free_ram_mb.clamp(256, 65536);
+    cfg.safe_mode_est_ram_per_account_mb =
+        cfg.safe_mode_est_ram_per_account_mb.clamp(150, 4096);
+    cfg.active_workspace = cfg.active_workspace.trim().to_string();
+    cfg.last_seen_version = cfg.last_seen_version.trim().to_string();
     cfg.game_presets = normalize_game_presets(cfg.game_presets);
     cfg
 }

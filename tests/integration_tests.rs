@@ -5,16 +5,33 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rainblox::accounts::{normalize_cookie, AccountProfile, AccountStore};
+use rainblox::accounts::{normalize_cookie, AccountProfile, AccountStore, AccountWindowRect};
+use rainblox::backup::{
+    export_encrypted_backup_dpapi, export_encrypted_backup_password, import_encrypted_backup_dpapi,
+    import_encrypted_backup_password, validate_backup_bundle, validate_config_safety,
+    validate_raw_import_file, BackupBundle, SafetyLevel,
+};
 use rainblox::config::{
     build_launch_uri, build_player_protocol_uri, export_config_json, extract_private_server_code,
     import_config_json, load_config, parse_target_override, redact_launch_uri, save_config,
-    AppConfig, GamePreset,
+    AppConfig, DiscordAlertRules, GamePreset,
+};
+use rainblox::diagnostics::{
+    build_redacted_feedback_bundle, redact_sensitive_text, run_diagnostics,
 };
 use rainblox::log_parser::{scan_roblox_log_metadata, LogStateParser};
 use rainblox::roblox_api::{send_discord_webhook, ApiBases, RobloxApiError, RobloxAuthClient};
+use rainblox::telemetry::{
+    advice_for_status, append_history_event, build_daily_report, compute_health_score,
+    compute_join_success_rate, evaluate_safe_mode_launch, export_daily_report_csv,
+    export_daily_report_json, list_history_dates, load_history_events, HistoryEvent,
+};
 use rainblox::watchdog::{WatchdogEngine, WatchdogHooks};
-use rainblox::win32::{clear_roblox_shared_cookies, protect_secret, unprotect_secret, MultiInstanceGuard};
+use rainblox::win32::{
+    clear_roblox_shared_cookies, protect_secret, unprotect_secret, MultiInstanceGuard,
+    SystemResourceInfo,
+};
+use rainblox::workspaces::{sanitize_workspace_id, WorkspaceManager};
 
 struct TempDir {
     path: std::path::PathBuf,
@@ -1311,4 +1328,1258 @@ fn test_watchdog_auto_applies_eco_cpu_and_periodic_ram_trim() {
     assert_eq!(hooks.trim_calls.lock().unwrap().len(), 1);
     assert_eq!(hooks.trim_calls.lock().unwrap()[0], vec![8101]);
     guard.release();
+}
+
+#[test]
+fn test_loading_stall_grace_configurable_and_zero_disables_relaunch() {
+    use rainblox::config::{normalize_config, DEFAULT_UNIVERSE_ID};
+    use rainblox::log_parser::{evaluate_loading_stall, LogState};
+
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.load_stall_grace_sec, 35);
+    cfg.load_stall_grace_sec = 0;
+    cfg.load_timeout_sec = 0;
+    let norm_zero = normalize_config(cfg);
+    assert_eq!(norm_zero.load_stall_grace_sec, 0);
+    assert_eq!(norm_zero.load_timeout_sec, 0);
+
+    let mut info = LogState::new(0.0);
+    info.state = "IN_GAME".to_string();
+    info.place_id = "8304191830".to_string();
+    info.universe_id = DEFAULT_UNIVERSE_ID.to_string();
+    info.load_stall_warning = "_MAP_CONFIG".to_string();
+    info.load_stall_since = 0.0;
+
+    // 1) stall_grace_sec = 120s (higher than load_timeout = 65s) must NOT cap to 65s
+    let (reason_40, evt_40) =
+        evaluate_loading_stall(&info, 40.0, 65.0, 120.0, DEFAULT_UNIVERSE_ID);
+    assert!(reason_40.is_none());
+    assert_eq!(
+        evt_40.as_deref(),
+        Some("Loading slow (_MAP_CONFIG) (40s/120s)")
+    );
+
+    let (reason_125, _) =
+        evaluate_loading_stall(&info, 125.0, 65.0, 120.0, DEFAULT_UNIVERSE_ID);
+    assert_eq!(
+        reason_125.as_deref(),
+        Some("Stuck on loading screen (_MAP_CONFIG)")
+    );
+
+    // 2) stall_grace_sec = 0 and load_timeout_sec = 0 disable relaunches even at 500s
+    let (reason_off, evt_off) =
+        evaluate_loading_stall(&info, 500.0, 0.0, 0.0, DEFAULT_UNIVERSE_ID);
+    assert!(reason_off.is_none());
+    assert_eq!(evt_off.as_deref(), Some("Loading (_MAP_CONFIG) (500s)"));
+
+    info.load_stall_warning.clear();
+    let (reason_map_off, evt_map_off) =
+        evaluate_loading_stall(&info, 500.0, 0.0, 0.0, DEFAULT_UNIVERSE_ID);
+    assert!(reason_map_off.is_none());
+    assert_eq!(
+        evt_map_off.as_deref(),
+        Some("Loading map (place 8304191830) (500s)")
+    );
+}
+
+struct RaceHooks {
+    clock: Mutex<f64>,
+    base_wall: f64,
+    live_pids: Mutex<Vec<u32>>,
+    ctimes: Mutex<HashMap<u32, f64>>,
+    killed: Mutex<Vec<u32>>,
+    launches: Mutex<Vec<(String, u32)>>,
+    log_dir: std::path::PathBuf,
+}
+
+impl WatchdogHooks for RaceHooks {
+    fn get_pids(&self) -> Vec<u32> {
+        self.live_pids.lock().unwrap().clone()
+    }
+    fn get_visible_pids(&self, candidate_pids: &[u32]) -> Vec<u32> {
+        candidate_pids.to_vec()
+    }
+    fn get_pid_ctime(&self, pid: u32) -> Option<f64> {
+        self.ctimes.lock().unwrap().get(&pid).copied()
+    }
+    fn kill_pid(&self, pid: u32) -> Result<(), String> {
+        self.live_pids.lock().unwrap().retain(|&p| p != pid);
+        self.killed.lock().unwrap().push(pid);
+        Ok(())
+    }
+    fn launch_protocol(&self, uri: &str) -> Result<Option<u32>, String> {
+        let mut launches = self.launches.lock().unwrap();
+        let pid = 9001 + (launches.len() as u32);
+        let now = *self.clock.lock().unwrap();
+        launches.push((uri.to_string(), pid));
+        self.live_pids.lock().unwrap().push(pid);
+        self.ctimes.lock().unwrap().insert(pid, self.base_wall + now);
+        // Simulate first account creating its log 13s after launch, and second account
+        // having no log file written yet right when the sweeper checks.
+        if pid == 9001 {
+            let btid = uri
+                .split("browsertrackerid:")
+                .nth(1)
+                .and_then(|s| s.split('+').next())
+                .unwrap_or("0");
+            let log_ts = self.base_wall + now + 13.0;
+            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(log_ts as i64, 0).unwrap();
+            let log_name = format!(
+                "0.750.0_{}_Player_RACE1_last.log",
+                dt.format("%Y%m%dT%H%M%SZ")
+            );
+            fs::write(
+                self.log_dir.join(log_name),
+                format!(
+                    "[FLog::LogWin32BTId] websiteBTId is {btid}\n\
+                     [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:8304191830, userid:11926789777, universeid:3183403065\n\
+                     [DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n"
+                ),
+            )
+            .unwrap();
+        }
+        Ok(Some(pid))
+    }
+    fn check_internet(&self) -> bool {
+        true
+    }
+    fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError> {
+        Ok(format!("TKT_{cookie}"))
+    }
+    fn resolve_share_link(&self, _cookie: &str, _code: str_ref) -> (String, String) {
+        (String::new(), String::new())
+    }
+    fn tile_windows(
+        &self,
+        _pids: &[u32],
+        _titles: &HashMap<u32, String>,
+        _pid_slots: &HashMap<u32, usize>,
+        _monitor_index: usize,
+        _mode: &str,
+        _width: i32,
+        _height: i32,
+        _gap_px: i32,
+    ) -> usize {
+        0
+    }
+    fn send_webhook(&self, _url: &str, _title: &str, _desc: &str, _color: u32) {}
+    fn clear_cookies(&self) -> bool {
+        true
+    }
+    fn clock_mono(&self) -> f64 {
+        *self.clock.lock().unwrap()
+    }
+    fn wall_clock(&self) -> f64 {
+        self.base_wall + *self.clock.lock().unwrap()
+    }
+    fn sleep(&self, _secs: f64) {}
+    fn player_exe(&self) -> String {
+        String::new()
+    }
+}
+
+#[test]
+fn test_duplicate_sweeper_never_kills_other_account_launching_pid() {
+    let dir = TempDir::new("rbx_race_sweep");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+
+    let base_wall = chrono::NaiveDateTime::parse_from_str("20261211T234900", "%Y%m%dT%H%M%S")
+        .unwrap()
+        .and_utc()
+        .timestamp() as f64;
+
+    let hooks = Arc::new(RaceHooks {
+        clock: Mutex::new(1.0),
+        base_wall,
+        live_pids: Mutex::new(Vec::new()),
+        ctimes: Mutex::new(HashMap::new()),
+        killed: Mutex::new(Vec::new()),
+        launches: Mutex::new(Vec::new()),
+        log_dir: log_dir.clone(),
+    });
+
+    let a1 = AccountProfile {
+        account_id: "agner".to_string(),
+        username: "Agnerwinn4141".to_string(),
+        user_id: "11926789777".to_string(),
+        encrypted_cookie: "e1".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let a2 = AccountProfile {
+        account_id: "sweet".to_string(),
+        username: "SweetZombie_5502".to_string(),
+        user_id: "4426499671".to_string(),
+        encrypted_cookie: "e2".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.launch_stagger_sec = 14;
+    cfg.relaunch_cooldown_sec = 5;
+
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![format!(
+        "Local\\RbxTest_{}",
+        uuid::Uuid::new_v4().simple()
+    )])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        vec![a1, a2],
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir),
+        0.0,
+    );
+
+    // Step 1: Agnerwinn4141 launches PID 9001 at t=1 (its log timestamp will be t=14)
+    let _ = engine.step();
+    assert_eq!(hooks.launches.lock().unwrap().len(), 1);
+
+    // Step 2: SweetZombie_5502 launches PID 9002 at t=15 (1s after Agner's log, with no log yet)
+    *hooks.clock.lock().unwrap() = 15.0;
+    let _ = engine.step();
+    assert_eq!(hooks.launches.lock().unwrap().len(), 2);
+
+    // Step 3: Next step runs reconcile_bindings + sweep_duplicate_pids_for_slot on Agnerwinn4141.
+    // Agnerwinn4141 MUST NOT mistake SweetZombie's PID 9002 for a duplicate of PID 9001!
+    *hooks.clock.lock().unwrap() = 16.0;
+    let snap3 = engine.step();
+    assert!(
+        hooks.killed.lock().unwrap().is_empty(),
+        "sibling launching PID 9002 must never be killed by duplicate sweeper"
+    );
+    assert_eq!(snap3.accounts[0].pid, Some(9001));
+    assert_eq!(snap3.accounts[1].pid, Some(9002));
+    guard.release();
+}
+
+#[test]
+fn test_log_parser_critical_settings_error_and_retry_recovery() {
+    let mut parser = LogStateParser::new(0.0);
+
+    // Normal FlagFetchingStarterModule lines must keep state UNKNOWN
+    parser.feed_line(
+        "2026-12-14T15:34:12.196Z,0.196353,0dc8,6,Warning [FLog::FlagFetchingStarterModule] Starting FlagFetchingStarterModule",
+        1.0,
+    );
+    parser.feed_line(
+        "2026-12-14T15:34:12.196Z,0.196353,0dc8,6,Warning [FLog::FlagFetchingStarterModule] Denied local configuration for: FFlagDisablePostFx",
+        1.5,
+    );
+    assert_eq!(parser.info.state, "UNKNOWN");
+
+    // Critical settings / flag fetch exceptions must mark DISCONNECTED with 3s fast rejoin
+    parser.feed_line(
+        "2026-12-14T15:34:18.236Z,6.236481,0dc8,6,Error [FLog::Error] fetch flag exception: HttpError: SslConnectFail",
+        2.0,
+    );
+    assert_eq!(parser.info.state, "DISCONNECTED");
+    assert_eq!(parser.info.fast_rejoin_grace_sec, Some(3.0));
+    assert!(parser.info.last_reason.contains("Critical settings"));
+    assert!(parser.info.last_reason.contains("SslConnectFail"));
+
+    parser.feed_line(
+        "2026-12-14T15:34:18.236Z,6.236481,0dc8,6,Error [FLog::FlagFetchingStarterModule] Failed to download or apply critical settings, please check your internet connection. Error info: HttpError: SslConnectFail",
+        2.5,
+    );
+    assert_eq!(parser.info.state, "DISCONNECTED");
+    assert_eq!(parser.info.fast_rejoin_grace_sec, Some(3.0));
+    assert!(parser.info.last_event_text.contains("Critical settings"));
+    assert!(parser.info.last_event_text.contains("SslConnectFail"));
+
+    // Retry succeeding with Successfully loaded flags transitions back to JOINING
+    parser.feed_line(
+        "2026-12-14T15:34:25.000Z,13.000000,0dc8,6,Warning [FLog::FlagFetchingStarterModule] Successfully loaded flags",
+        3.0,
+    );
+    assert_eq!(parser.info.state, "JOINING");
+    assert_eq!(parser.info.fast_rejoin_grace_sec, None);
+}
+
+struct ErrorDialogHooks {
+    clock: Mutex<f64>,
+    pid_ctime: f64,
+    online: Mutex<bool>,
+    live_pids: Mutex<Vec<u32>>,
+    dialogs: Mutex<HashMap<u32, String>>,
+    crash_dialogs: Mutex<Vec<(u32, String)>>,
+    dismissed_crash_calls: Mutex<usize>,
+    killed: Mutex<Vec<u32>>,
+    launches: Mutex<Vec<(String, u32)>>,
+    log_dir: std::path::PathBuf,
+}
+
+impl WatchdogHooks for ErrorDialogHooks {
+    fn get_pids(&self) -> Vec<u32> {
+        self.live_pids.lock().unwrap().clone()
+    }
+    fn get_visible_pids(&self, candidate_pids: &[u32]) -> Vec<u32> {
+        // #32770 dialogs are excluded from visible game windows
+        let dlgs = self.dialogs.lock().unwrap();
+        candidate_pids
+            .iter()
+            .copied()
+            .filter(|pid| !dlgs.contains_key(pid))
+            .collect()
+    }
+    fn get_error_dialogs(&self, candidate_pids: &[u32]) -> HashMap<u32, String> {
+        let dlgs = self.dialogs.lock().unwrap();
+        candidate_pids
+            .iter()
+            .filter_map(|pid| dlgs.get(pid).map(|msg| (*pid, msg.clone())))
+            .collect()
+    }
+    fn dismiss_crash_dialogs(&self) -> Vec<(u32, String)> {
+        *self.dismissed_crash_calls.lock().unwrap() += 1;
+        let mut cd = self.crash_dialogs.lock().unwrap();
+        std::mem::take(&mut *cd)
+    }
+    fn get_pid_ctime(&self, _pid: u32) -> Option<f64> {
+        Some(self.pid_ctime)
+    }
+    fn kill_pid(&self, pid: u32) -> Result<(), String> {
+        self.live_pids.lock().unwrap().retain(|&p| p != pid);
+        self.dialogs.lock().unwrap().remove(&pid);
+        self.killed.lock().unwrap().push(pid);
+        Ok(())
+    }
+    fn launch_protocol(&self, uri: &str) -> Result<Option<u32>, String> {
+        let mut launches = self.launches.lock().unwrap();
+        let pid = 8200 + (launches.len() as u32) + 1;
+        launches.push((uri.to_string(), pid));
+        self.live_pids.lock().unwrap().push(pid);
+        let btid = uri
+            .split("browsertrackerid:")
+            .nth(1)
+            .and_then(|s| s.split('+').next())
+            .unwrap_or("0");
+        let log_path = self.log_dir.join(format!(
+            "0.750.0_20261214T15360{}_Player_{pid}_last.log",
+            launches.len()
+        ));
+        fs::write(
+            log_path,
+            format!(
+                "[FLog::LogWin32BTId] websiteBTId is {btid}\n\
+                 ! Joining game 'g' place 8304191830 at 1.2.3.4\n\
+                 [DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n"
+            ),
+        )
+        .unwrap();
+        Ok(Some(pid))
+    }
+    fn check_internet(&self) -> bool {
+        *self.online.lock().unwrap()
+    }
+    fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError> {
+        Ok(format!("TKT_{cookie}"))
+    }
+    fn resolve_share_link(&self, _cookie: &str, _code: str_ref) -> (String, String) {
+        (String::new(), String::new())
+    }
+    fn tile_windows(
+        &self,
+        _pids: &[u32],
+        _titles: &HashMap<u32, String>,
+        _pid_slots: &HashMap<u32, usize>,
+        _monitor_index: usize,
+        _mode: &str,
+        _width: i32,
+        _height: i32,
+        _gap_px: i32,
+    ) -> usize {
+        0
+    }
+    fn send_webhook(&self, _url: &str, _title: &str, _desc: &str, _color: u32) {}
+    fn clear_cookies(&self) -> bool {
+        true
+    }
+    fn clock_mono(&self) -> f64 {
+        *self.clock.lock().unwrap()
+    }
+    fn wall_clock(&self) -> f64 {
+        1_700_000_200.0 + *self.clock.lock().unwrap()
+    }
+    fn sleep(&self, _secs: f64) {}
+    fn player_exe(&self) -> String {
+        String::new()
+    }
+}
+
+#[test]
+fn test_watchdog_error_dialog_dismisses_and_relaunches() {
+    let dir = TempDir::new("rbx_err_dlg");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("0.750.0_20261214T153412Z_Player_8101_last.log"),
+        "[FLog::Output] ! Joining game 'g' place 8304191830 at 1.2.3.4\n\
+         [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:8304191830, userid:555111, universeid:3183403065\n",
+    )
+    .unwrap();
+
+    let ts_live = chrono::NaiveDateTime::parse_from_str("20261214T153412", "%Y%m%dT%H%M%S")
+        .unwrap()
+        .and_utc()
+        .timestamp() as f64;
+    let mut initial_dlgs = HashMap::new();
+    initial_dlgs.insert(
+        8101u32,
+        "Failed to download or apply critical settings, please check your internet connection."
+            .to_string(),
+    );
+
+    let hooks = Arc::new(ErrorDialogHooks {
+        clock: Mutex::new(10.0),
+        pid_ctime: ts_live,
+        online: Mutex::new(true),
+        live_pids: Mutex::new(vec![8101]),
+        dialogs: Mutex::new(initial_dlgs),
+        crash_dialogs: Mutex::new(vec![(9901, "Crash handler error".to_string())]),
+        dismissed_crash_calls: Mutex::new(0),
+        killed: Mutex::new(Vec::new()),
+        launches: Mutex::new(Vec::new()),
+        log_dir: log_dir.clone(),
+    });
+
+    let acc = AccountProfile {
+        account_id: "dlg1".to_string(),
+        username: "DialogTester".to_string(),
+        user_id: "555111".to_string(),
+        encrypted_cookie: "e1".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.relaunch_cooldown_sec = 5;
+    cfg.disconnect_grace_sec = 10;
+
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![format!(
+        "Local\\RbxDlgTest_{}",
+        uuid::Uuid::new_v4().simple()
+    )])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        vec![acc],
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir),
+        0.0,
+    );
+
+    // Case 1: Popup appears -> ERROR_DIALOG (never TRAY_ONLY), crash dialog dismissed, then relaunched after 3s
+    let s1 = engine.step();
+    assert_eq!(s1.accounts[0].status, "ERROR_DIALOG");
+    assert_eq!(*hooks.dismissed_crash_calls.lock().unwrap(), 1);
+    assert!(hooks.killed.lock().unwrap().is_empty());
+
+    *hooks.clock.lock().unwrap() = 14.0;
+    let s2 = engine.step();
+    assert_eq!(s2.accounts[0].status, "LAUNCHING");
+    assert_eq!(*hooks.killed.lock().unwrap(), vec![8101]);
+    assert_eq!(hooks.launches.lock().unwrap().len(), 1);
+    let new_pid = s2.accounts[0].pid.expect("new pid");
+
+    // Case 2: Error popup appears while internet is offline -> popup dismissed immediately after 3s grace,
+    // status becomes OFFLINE, and relaunches with preserved Error popup reason once online
+    *hooks.online.lock().unwrap() = false;
+    hooks.dialogs.lock().unwrap().insert(
+        new_pid,
+        "Failed to download or apply critical settings, please check your internet connection."
+            .to_string(),
+    );
+    *hooks.clock.lock().unwrap() = 20.0;
+    let s3 = engine.step();
+    assert_eq!(s3.accounts[0].status, "ERROR_DIALOG");
+
+    *hooks.clock.lock().unwrap() = 24.0;
+    let s4 = engine.step();
+    assert_eq!(s4.accounts[0].status, "OFFLINE");
+    assert_eq!(s4.accounts[0].pid, None, "stuck popup PID must be killed while offline");
+    assert!(hooks.killed.lock().unwrap().contains(&new_pid));
+
+    *hooks.online.lock().unwrap() = true;
+    *hooks.clock.lock().unwrap() = 26.0;
+    let s5 = engine.step();
+    assert_eq!(s5.accounts[0].status, "LAUNCHING");
+    assert!(s5.accounts[0].last_event.contains("Error popup:"));
+    assert_eq!(hooks.launches.lock().unwrap().len(), 2);
+
+    guard.release();
+}
+
+#[test]
+fn test_log_parser_post_teleport_delayed_client_disconnect() {
+    // 1a. Exact real-log sequence in same poll (`now = 10.0`), delayed Client:Disconnect +0.89s later
+    let mut p_same_now = LogStateParser::new(0.0);
+    let real_lines = [
+        "2026-12-15T21:39:13.845Z,2.845354,4c70,6,Info [DFLog::NetworkClient] Connection accepted from 128.116.97.33|58997",
+        "2026-12-15T21:39:38.641Z,27.641804,23ac,6,Info [FLog::UgcExperienceController] UgcExperienceController: doTeleport: url ",
+        "2026-12-15T21:39:38.737Z,27.737513,1158,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        "2026-12-15T21:39:38.873Z,27.873659,2098,6 [FLog::Output] ! Joining game '60635cbc-9f04-4f13-bb85-1208d860a124' place 8304191830 at 10.32.39.159",
+        "2026-12-15T21:39:39.045Z,28.045061,43b8,6,Info [DFLog::NetworkClient] Connection accepted from 128.116.46.33|53873",
+        "2026-12-15T21:39:39.935Z,28.935852,2098,6,Info [DFLog::NetworkClient] Client:Disconnect",
+    ];
+    for line in real_lines {
+        p_same_now.feed_line(line, 10.0);
+    }
+    assert_eq!(p_same_now.info.state, "IN_GAME");
+
+    // 1b. Same real-log sequence across later poll (`now + 3.0`)
+    let mut p_later_poll = LogStateParser::new(0.0);
+    p_later_poll.feed_line(real_lines[0], 10.0);
+    p_later_poll.feed_line(real_lines[1], 35.0);
+    p_later_poll.feed_line(real_lines[2], 35.0);
+    p_later_poll.feed_line(real_lines[3], 35.0);
+    p_later_poll.feed_line(real_lines[4], 35.0);
+    assert_eq!(p_later_poll.info.state, "IN_GAME");
+    p_later_poll.feed_line(real_lines[5], 38.0);
+    assert_eq!(p_later_poll.info.state, "IN_GAME");
+
+    // 2. A second Client:Disconnect after the one-shot cleanup is consumed -> DISCONNECTED
+    p_later_poll.feed_line(
+        "2026-12-15T21:39:40.500Z,29.500000,2098,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        38.5,
+    );
+    assert_eq!(p_later_poll.info.state, "DISCONNECTED");
+    assert_eq!(p_later_poll.info.last_reason, "Connection lost");
+
+    // 3. Real disconnect lines arriving 1s after post-teleport Connection accepted -> DISCONNECTED
+    for real_disc_line in [
+        "2026-12-15T21:39:40.045Z,29.045061,43b8,6 [FLog::Network] Connection lost",
+        "2026-12-15T21:39:40.045Z,29.045061,43b8,6 [FLog::Error] ErrorPrompt shown",
+        "2026-12-15T21:39:40.045Z,29.045061,43b8,6 [FLog::Network] Disconnect reason received: 277",
+    ] {
+        let mut p = LogStateParser::new(0.0);
+        for line in &real_lines[..5] {
+            p.feed_line(line, 10.0);
+        }
+        assert_eq!(p.info.state, "IN_GAME");
+        p.feed_line(real_disc_line, 11.0);
+        assert_eq!(
+            p.info.state, "DISCONNECTED",
+            "expected DISCONNECTED for line: {real_disc_line}"
+        );
+    }
+
+    // 4. Single-batch replay with Roblox uptime timestamps where Client:Disconnect occurs 60s later (same `now`) -> DISCONNECTED
+    let mut p_uptime_expired = LogStateParser::new(0.0);
+    for line in &real_lines[..5] {
+        p_uptime_expired.feed_line(line, 10.0);
+    }
+    p_uptime_expired.feed_line(
+        "2026-12-15T21:40:39.045Z,88.045061,2098,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        10.0,
+    );
+    assert_eq!(p_uptime_expired.info.state, "DISCONNECTED");
+    assert_eq!(p_uptime_expired.info.last_reason, "Connection lost");
+
+    // 5. Cleanup Client:Disconnect #2 already happened during JOINING before Connection accepted -> subsequent Client:Disconnect -> DISCONNECTED
+    let mut p_cleanup_in_joining = LogStateParser::new(0.0);
+    p_cleanup_in_joining.feed_line(real_lines[0], 1.0);
+    p_cleanup_in_joining.feed_line(real_lines[1], 2.0); // doTeleport
+    p_cleanup_in_joining.feed_line(real_lines[2], 2.1); // Client:Disconnect #1 (TELEPORTING)
+    p_cleanup_in_joining.feed_line(real_lines[3], 2.2); // ! Joining game (JOINING)
+    p_cleanup_in_joining.feed_line(
+        "2026-12-15T21:39:38.950Z,27.950000,2098,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        2.3,
+    ); // Client:Disconnect #2 during JOINING
+    p_cleanup_in_joining.feed_line(real_lines[4], 2.5); // Connection accepted -> IN_GAME
+    assert_eq!(p_cleanup_in_joining.info.state, "IN_GAME");
+    p_cleanup_in_joining.feed_line(
+        "2026-12-15T21:39:40.045Z,29.045061,2098,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        3.5,
+    );
+    assert_eq!(p_cleanup_in_joining.info.state, "DISCONNECTED");
+
+    // 6. Initial launch (no doTeleport): Client:Disconnect 1s after Connection accepted -> DISCONNECTED
+    let mut p_initial = LogStateParser::new(0.0);
+    p_initial.feed_line(
+        "2026-12-15T21:39:13.664Z,2.664897,43b8,6 [FLog::Output] ! Joining game 'abc' place 8304191830 at 10.182.4.34",
+        1.0,
+    );
+    p_initial.feed_line(real_lines[0], 1.5);
+    assert_eq!(p_initial.info.state, "IN_GAME");
+    p_initial.feed_line(
+        "2026-12-15T21:39:14.845Z,3.845354,4c70,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        2.5,
+    );
+    assert_eq!(p_initial.info.state, "DISCONNECTED");
+}
+
+struct FeatureV230Hooks {
+    clock: Mutex<f64>,
+    live_pids: Mutex<Vec<u32>>,
+    ctimes: Mutex<HashMap<u32, f64>>,
+    launches: Mutex<Vec<(String, u32)>>,
+    killed: Mutex<Vec<u32>>,
+    ram_map: Mutex<HashMap<u32, u64>>,
+    webhooks: Mutex<Vec<(String, String, u32)>>,
+    sys_res: Mutex<SystemResourceInfo>,
+    fail_auth_next: Mutex<bool>,
+    log_dir: std::path::PathBuf,
+}
+
+impl FeatureV230Hooks {
+    fn new(log_dir: std::path::PathBuf) -> Self {
+        Self {
+            clock: Mutex::new(100.0),
+            live_pids: Mutex::new(Vec::new()),
+            ctimes: Mutex::new(HashMap::new()),
+            launches: Mutex::new(Vec::new()),
+            killed: Mutex::new(Vec::new()),
+            ram_map: Mutex::new(HashMap::new()),
+            webhooks: Mutex::new(Vec::new()),
+            sys_res: Mutex::new(SystemResourceInfo::default()),
+            fail_auth_next: Mutex::new(false),
+            log_dir,
+        }
+    }
+}
+
+impl WatchdogHooks for FeatureV230Hooks {
+    fn get_pids(&self) -> Vec<u32> {
+        self.live_pids.lock().unwrap().clone()
+    }
+    fn get_visible_pids(&self, candidate_pids: &[u32]) -> Vec<u32> {
+        candidate_pids.to_vec()
+    }
+    fn get_pid_ctime(&self, pid: u32) -> Option<f64> {
+        self.ctimes.lock().unwrap().get(&pid).copied()
+    }
+    fn kill_pid(&self, pid: u32) -> Result<(), String> {
+        self.live_pids.lock().unwrap().retain(|&p| p != pid);
+        self.killed.lock().unwrap().push(pid);
+        Ok(())
+    }
+    fn launch_protocol(&self, uri: &str) -> Result<Option<u32>, String> {
+        let mut launches = self.launches.lock().unwrap();
+        let pid = 11000 + (launches.len() as u32) + 1;
+        launches.push((uri.to_string(), pid));
+        self.live_pids.lock().unwrap().push(pid);
+        let now = *self.clock.lock().unwrap();
+        self.ctimes.lock().unwrap().insert(pid, 1_700_000_200.0 + now);
+        self.ram_map.lock().unwrap().insert(pid, 480);
+        let btid = uri
+            .split("browsertrackerid:")
+            .nth(1)
+            .and_then(|s| s.split('+').next())
+            .unwrap_or("0");
+        let log_path = self
+            .log_dir
+            .join(format!("0.750.0_20261217T01095{}_Player_{pid}_last.log", launches.len()));
+        fs::write(
+            log_path,
+            format!(
+                "[FLog::LogWin32BTId] websiteBTId is {btid}\n\
+                 ! Joining game 'g' place 8304191830 at 1.2.3.4\n\
+                 [DFLog::NetworkClient] Connection accepted from 1.2.3.4|1000\n"
+            ),
+        )
+        .expect("write mock log");
+        Ok(Some(pid))
+    }
+    fn check_internet(&self) -> bool {
+        true
+    }
+    fn fetch_auth_ticket(&self, cookie: &str) -> Result<String, RobloxApiError> {
+        let mut fa = self.fail_auth_next.lock().unwrap();
+        if *fa {
+            *fa = false;
+            return Err(RobloxApiError::Auth("HTTP 401 unauthorized".to_string()));
+        }
+        Ok(format!("TKT_{cookie}"))
+    }
+    fn resolve_share_link(&self, _cookie: &str, _code: &str) -> (String, String) {
+        (String::new(), String::new())
+    }
+    fn tile_windows(
+        &self,
+        _pids: &[u32],
+        _titles: &HashMap<u32, String>,
+        _pid_slots: &HashMap<u32, usize>,
+        _monitor_index: usize,
+        _mode: &str,
+        _width: i32,
+        _height: i32,
+        _gap_px: i32,
+    ) -> usize {
+        0
+    }
+    fn get_ram_by_pid(&self, pids: &[u32]) -> HashMap<u32, u64> {
+        let map = self.ram_map.lock().unwrap();
+        pids.iter()
+            .filter_map(|&p| map.get(&p).map(|&mb| (p, mb)))
+            .collect()
+    }
+    fn system_resources(&self) -> SystemResourceInfo {
+        self.sys_res.lock().unwrap().clone()
+    }
+    fn send_webhook(&self, _url: &str, title: &str, desc: &str, color: u32) {
+        self.webhooks
+            .lock()
+            .unwrap()
+            .push((title.to_string(), desc.to_string(), color));
+    }
+    fn clear_cookies(&self) -> bool {
+        true
+    }
+    fn clock_mono(&self) -> f64 {
+        *self.clock.lock().unwrap()
+    }
+    fn wall_clock(&self) -> f64 {
+        1_700_000_200.0 + *self.clock.lock().unwrap()
+    }
+    fn sleep(&self, _secs: f64) {}
+    fn player_exe(&self) -> String {
+        String::new()
+    }
+}
+
+#[test]
+fn test_health_score_and_join_success_rate() {
+    assert_eq!(compute_join_success_rate(0, 0), 100);
+    assert_eq!(compute_join_success_rate(4, 3), 75);
+    assert_eq!(compute_join_success_rate(2, 5), 100);
+
+    let healthy = compute_health_score("IN_GAME", false, 0, 2, 2, 0, 500);
+    assert_eq!(healthy, 100);
+
+    let high_ram = compute_health_score("IN_GAME", false, 1, 4, 3, 0, 2700);
+    assert!(high_ram < healthy && high_ram >= 50);
+
+    let fatal = compute_health_score("AUTH_ERROR", true, 5, 5, 1, 3, 400);
+    assert!(fatal <= 25);
+}
+
+#[test]
+fn test_pause_all_resume_all_and_rejoin_countdown() {
+    let dir = TempDir::new("rbx_pause_cd");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let hooks = Arc::new(FeatureV230Hooks::new(log_dir.clone()));
+
+    let acc = AccountProfile {
+        account_id: "p1".to_string(),
+        username: "PauseUser".to_string(),
+        user_id: "501".to_string(),
+        encrypted_cookie: "c1".to_string(),
+        relaunch_cooldown_sec: Some(30),
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.launch_stagger_sec = 0;
+    let mname = format!("Local\\RAINBLOX_PA_{}", uuid::Uuid::new_v4().simple());
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![mname])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        vec![acc],
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir.clone()),
+        0.0,
+    );
+    engine.set_running(true);
+
+    // Pause All prevents launch when not running
+    engine.pause_all();
+    assert!(engine.is_paused_all());
+    let snap_paused = engine.step();
+    assert!(snap_paused.paused_all);
+    assert_eq!(snap_paused.accounts[0].status, "PAUSED_ALL");
+    assert!(hooks.launches.lock().unwrap().is_empty());
+
+    // Resume All launches and enters IN_GAME
+    engine.resume_all();
+    assert!(!engine.is_paused_all());
+    let snap1 = engine.step();
+    assert_eq!(snap1.accounts[0].status, "LAUNCHING");
+
+    *hooks.clock.lock().unwrap() = 102.0;
+    let snap2 = engine.step();
+    assert_eq!(snap2.accounts[0].status, "IN_GAME");
+    assert_eq!(snap2.accounts[0].ram_mb, 480);
+
+    // Kill process externally while inside 30s cooldown -> COOLDOWN with countdown
+    let pid = snap2.accounts[0].pid.unwrap();
+    hooks.kill_pid(pid).unwrap();
+    *hooks.clock.lock().unwrap() = 110.0;
+    let snap3 = engine.step();
+    assert_eq!(snap3.accounts[0].status, "COOLDOWN");
+    assert_eq!(snap3.accounts[0].next_rejoin_in_sec, Some(20));
+
+    guard.release();
+}
+
+#[test]
+fn test_fatal_advice_and_max_retries_fatal_status() {
+    for st in [
+        "AUTH_ERROR",
+        "OUTDATED_CLIENT",
+        "ACCOUNT_RESTRICTED",
+        "NEED_ADMIN",
+        "MAX_RETRIES",
+        "RATE_LIMITED",
+        "OFFLINE",
+    ] {
+        let adv = advice_for_status(st, false, "test error").expect("advice exists");
+        assert!(!adv.title_th.is_empty());
+        assert!(!adv.cause_th.is_empty());
+        assert!(!adv.actions.is_empty());
+    }
+    assert!(advice_for_status("IN_GAME", false, "").is_none());
+
+    let dir = TempDir::new("rbx_maxret");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let hooks = Arc::new(FeatureV230Hooks::new(log_dir.clone()));
+
+    let acc = AccountProfile {
+        account_id: "m1".to_string(),
+        username: "MaxRetryUser".to_string(),
+        user_id: "601".to_string(),
+        encrypted_cookie: "c1".to_string(),
+        relaunch_cooldown_sec: Some(5),
+        max_retries: 1,
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.launch_stagger_sec = 0;
+    let mname = format!("Local\\RAINBLOX_MR_{}", uuid::Uuid::new_v4().simple());
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![mname])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        vec![acc],
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir),
+        0.0,
+    );
+    engine.set_running(true);
+
+    // Launch #1 (consecutive_failures -> 1 == max_retries)
+    let s1 = engine.step();
+    assert_eq!(s1.accounts[0].status, "LAUNCHING");
+    let pid = s1.accounts[0].pid.unwrap();
+    hooks.kill_pid(pid).unwrap();
+
+    // After cooldown expires, next attempt hits max_retries -> MAX_RETRIES + fatal_paused
+    *hooks.clock.lock().unwrap() = 110.0;
+    let s2 = engine.step();
+    assert_eq!(s2.accounts[0].status, "MAX_RETRIES");
+    assert!(s2.accounts[0].fatal_paused);
+    assert!(!s2.accounts[0].enabled);
+
+    guard.release();
+}
+
+#[test]
+fn test_workspace_save_load_apply_preserves_cookies() {
+    let dir = TempDir::new("rbx_ws");
+    let mgr = WorkspaceManager::new(&dir.path);
+
+    assert!(sanitize_workspace_id("Anime Adventures").contains("anime-adventures"));
+    let thai_id = sanitize_workspace_id("ชุดทดสอบ");
+    assert!(thai_id.starts_with("ws-"));
+
+    let mut cfg = AppConfig::default();
+    cfg.place_id = "2753915549".to_string();
+    cfg.game_name = "Blox Fruits".to_string();
+
+    let acc = AccountProfile {
+        account_id: "a1".to_string(),
+        username: "Runner1".to_string(),
+        user_id: "111".to_string(),
+        encrypted_cookie: "dpapi:SECRET_STAY_INTACT".to_string(),
+        place_id: "2753915549".to_string(),
+        group_tag: "Grind".to_string(),
+        enabled: true,
+        window_rect: Some(AccountWindowRect {
+            monitor: 0,
+            x: 100,
+            y: 50,
+            width: 640,
+            height: 480,
+        }),
+        ..Default::default()
+    };
+
+    let saved = mgr
+        .save_workspace(None, "ชุดทดสอบ Blox Fruits", "Farming preset", &cfg, &[acc.clone()])
+        .expect("save workspace");
+    let raw_ws = fs::read_to_string(mgr.dir.join(format!("{}.json", saved.id))).unwrap();
+    assert!(!raw_ws.contains("SECRET_STAY_INTACT"));
+
+    assert!(mgr.load_workspace("../evil").is_err());
+
+    let list = mgr.list();
+    assert_eq!(list.len(), 1);
+    let loaded = mgr.load_workspace(&saved.id).expect("load ws");
+    assert_eq!(loaded.config.place_id, "2753915549");
+
+    // Mutate current account and verify apply restores workspace settings while preserving cookie
+    let mut modified = acc.clone();
+    modified.enabled = false;
+    modified.group_tag = "Other".to_string();
+    modified.encrypted_cookie = "dpapi:NEW_COOKIE".to_string();
+    let applied = WorkspaceManager::apply_workspace_to_accounts(&loaded, &[modified]);
+    assert!(applied[0].enabled);
+    assert_eq!(applied[0].group_tag, "Grind");
+    assert_eq!(applied[0].encrypted_cookie, "dpapi:NEW_COOKIE");
+    assert_eq!(applied[0].window_rect.as_ref().unwrap().width, 640);
+
+    mgr.delete_workspace(&saved.id).expect("delete");
+    assert!(mgr.list().is_empty());
+}
+
+#[test]
+fn test_custom_window_rect_normalization() {
+    let dir = TempDir::new("rbx_rect");
+    let store = AccountStore::new(&dir.path.join("accounts.json"));
+    let acc = AccountProfile {
+        account_id: "r1".to_string(),
+        username: "RectUser".to_string(),
+        encrypted_cookie: "dpapi:abc".to_string(),
+        window_rect: Some(AccountWindowRect {
+            monitor: 1,
+            x: 50,
+            y: 40,
+            width: 120,  // clamped to 320
+            height: 9999, // clamped to 4320
+        }),
+        ..Default::default()
+    };
+    store.upsert(acc).expect("upsert");
+    let loaded = store.load();
+    let r = loaded[0].window_rect.as_ref().unwrap();
+    assert_eq!(r.width, 320);
+    assert_eq!(r.height, 4320);
+    assert_eq!(r.x, 50);
+    assert_eq!(r.y, 40);
+}
+
+#[test]
+fn test_discord_granular_alert_rules_join_threshold_and_fatal() {
+    let dir = TempDir::new("rbx_discord");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let hooks = Arc::new(FeatureV230Hooks::new(log_dir.clone()));
+
+    let acc = AccountProfile {
+        account_id: "d1".to_string(),
+        username: "DiscordUser".to_string(),
+        user_id: "701".to_string(),
+        encrypted_cookie: "c1".to_string(),
+        relaunch_cooldown_sec: Some(5),
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.launch_stagger_sec = 0;
+    cfg.discord_webhook_url = "https://discord.com/api/webhooks/123/abc".to_string();
+    cfg.discord_alerts = DiscordAlertRules {
+        notify_on_join_success: true,
+        notify_on_rejoin: true,
+        notify_on_rejoin_threshold: true,
+        rejoin_threshold_count: 1,
+        notify_on_fatal_error: true,
+        notify_on_safe_mode_limit: false,
+    };
+
+    let mname = format!("Local\\RAINBLOX_DC_{}", uuid::Uuid::new_v4().simple());
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![mname])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        vec![acc],
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir),
+        0.0,
+    );
+    engine.set_running(true);
+
+    // 1st launch + join success
+    let s1 = engine.step();
+    *hooks.clock.lock().unwrap() = 102.0;
+    engine.step();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    {
+        let wh = hooks.webhooks.lock().unwrap();
+        assert!(wh.iter().any(|(t, _, _)| t.starts_with("Rejoin:")));
+        assert!(wh.iter().any(|(t, _, _)| t.starts_with("Joined Game:")));
+    }
+
+    // 2nd launch triggers threshold (> 1)
+    hooks.kill_pid(s1.accounts[0].pid.unwrap()).unwrap();
+    *hooks.clock.lock().unwrap() = 110.0;
+    engine.step();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    {
+        let wh = hooks.webhooks.lock().unwrap();
+        assert!(wh.iter().any(|(t, _, _)| t.starts_with("Frequent Rejoin Alert:")));
+    }
+
+    // Auth failure triggers fatal alert; disabling notify_on_fatal_error suppresses it
+    hooks.webhooks.lock().unwrap().clear();
+    let s2 = engine.step();
+    if let Some(pid) = s2.accounts[0].pid {
+        hooks.kill_pid(pid).unwrap();
+    }
+    *hooks.fail_auth_next.lock().unwrap() = true;
+    *hooks.clock.lock().unwrap() = 120.0;
+    engine.step();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(hooks
+        .webhooks
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(t, _, _)| t.starts_with("Cookie Expired:")));
+
+    guard.release();
+}
+
+#[test]
+fn test_daily_history_report_sorting_csv_bom_and_json_export() {
+    let dir = TempDir::new("rbx_hist");
+    let date = "2026-12-17";
+    let events = vec![
+        HistoryEvent {
+            timestamp: "2026-12-17T01:00:00+07:00".to_string(),
+            date: date.to_string(),
+            account_id: "a1".to_string(),
+            account_label: "LowDisc, Acc".to_string(),
+            username: "u1".to_string(),
+            group_tag: "G1".to_string(),
+            game_name: "Anime Adventures".to_string(),
+            place_id: "8304191830".to_string(),
+            event_type: "DISCONNECT".to_string(),
+            status: "DISCONNECTED".to_string(),
+            detail: "Lost connection".to_string(),
+            ram_mb: 500,
+        },
+        HistoryEvent {
+            timestamp: "2026-12-17T01:01:00+07:00".to_string(),
+            date: date.to_string(),
+            account_id: "a2".to_string(),
+            account_label: "HighDisc".to_string(),
+            username: "u2".to_string(),
+            group_tag: "G2".to_string(),
+            game_name: "Blox Fruits".to_string(),
+            place_id: "2753915549".to_string(),
+            event_type: "DISCONNECT".to_string(),
+            status: "DISCONNECTED".to_string(),
+            detail: "Error 277".to_string(),
+            ram_mb: 700,
+        },
+        HistoryEvent {
+            timestamp: "2026-12-17T01:02:00+07:00".to_string(),
+            date: date.to_string(),
+            account_id: "a2".to_string(),
+            account_label: "HighDisc".to_string(),
+            username: "u2".to_string(),
+            group_tag: "G2".to_string(),
+            game_name: "Blox Fruits".to_string(),
+            place_id: "2753915549".to_string(),
+            event_type: "DISCONNECT".to_string(),
+            status: "DISCONNECTED".to_string(),
+            detail: "Error 277 again".to_string(),
+            ram_mb: 900,
+        },
+    ];
+    for ev in &events {
+        append_history_event(&dir.path, ev);
+    }
+    let dates = list_history_dates(&dir.path);
+    assert!(dates.contains(&date.to_string()));
+    let loaded = load_history_events(&dir.path, date);
+    assert_eq!(loaded.len(), 3);
+
+    let report = build_daily_report(date, &loaded, &[]);
+    assert_eq!(report.total_disconnects, 3);
+    assert_eq!(report.accounts[0].account_id, "a2");
+    assert_eq!(report.accounts[0].disconnect_count, 2);
+    assert_eq!(report.accounts[0].avg_ram_mb, 800);
+    assert_eq!(report.accounts[0].peak_ram_mb, 900);
+
+    let csv = export_daily_report_csv(&report);
+    assert!(csv.starts_with('\u{FEFF}'));
+    assert!(csv.contains("\"LowDisc, Acc\""));
+
+    let json = export_daily_report_json(&report).expect("json");
+    assert!(json.contains("\"HighDisc\""));
+}
+
+#[test]
+fn test_diagnostics_and_sensitive_redaction_scrubs_all_secrets() {
+    let dir = TempDir::new("rbx_diag");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let hooks = Arc::new(FeatureV230Hooks::new(log_dir.clone()));
+    let mname = format!("Local\\RAINBLOX_DG_{}", uuid::Uuid::new_v4().simple());
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![mname])));
+    let acc = AccountProfile {
+        account_id: "x1".to_string(),
+        alias: "SecretAlias".to_string(),
+        username: "SecretUser99".to_string(),
+        user_id: "999888777".to_string(),
+        encrypted_cookie: "dpapi:AAAA1111".to_string(),
+        ..Default::default()
+    };
+    let mut engine = WatchdogEngine::new(
+        AppConfig::default(),
+        vec![acc],
+        hooks,
+        Arc::new(|_| Ok("x".to_string())),
+        guard.clone(),
+        Some(log_dir.clone()),
+        0.0,
+    );
+    let snap = engine.inspect_snapshot();
+    let diag = run_diagnostics(
+        &AppConfig::default(),
+        &snap,
+        &dir.path.join("config.json"),
+        &dir.path.join("accounts.json"),
+        Some(&log_dir),
+    );
+    assert!(diag.checks.len() >= 7);
+
+    let raw = "cookie=_|WARNING:-DO-NOT-SHARE-THIS.|_SUPERSECRET123 .ROBLOSECURITY=XYZ999 dpapi:QWER1234 gameinfo:TICKET_ABC https://discord.com/api/webhooks/111/secretToken https://www.roblox.com/games/1?privateServerLinkCode=MYVIP99 C:\\Users\\Alice\\AppData\\Local";
+    let clean = redact_sensitive_text(raw);
+    assert!(!clean.contains("SUPERSECRET123"));
+    assert!(!clean.contains("XYZ999"));
+    assert!(!clean.contains("QWER1234"));
+    assert!(!clean.contains("TICKET_ABC"));
+    assert!(!clean.contains("secretToken"));
+    assert!(!clean.contains("MYVIP99"));
+    assert!(!clean.contains("Alice"));
+
+    let bundle = build_redacted_feedback_bundle(
+        "Bug Report",
+        "Crash on C:\\Users\\Alice\\Desktop",
+        Some(&diag),
+        &[raw.to_string()],
+        &snap,
+    );
+    assert!(!bundle.contains("SecretAlias"));
+    assert!(!bundle.contains("SecretUser99"));
+    assert!(!bundle.contains("999888777"));
+    assert!(!bundle.contains("Alice"));
+    assert!(bundle.contains("Account #1:"));
+
+    guard.release();
+}
+
+#[test]
+fn test_safe_mode_assessment_and_engine_concurrency_cap() {
+    let mut cfg = AppConfig::default();
+    cfg.safe_mode_enabled = true;
+    cfg.safe_mode_max_concurrent = 2;
+    cfg.safe_mode_min_free_ram_mb = 2048;
+    cfg.safe_mode_est_ram_per_account_mb = 800;
+
+    let low_res = SystemResourceInfo {
+        total_ram_mb: 8192,
+        avail_ram_mb: 2900,
+        ram_used_pct: 65,
+        cpu_cores: 4,
+    };
+    let assess = evaluate_safe_mode_launch(&low_res, 1, 3, &cfg);
+    assert!(assess.should_warn);
+    assert!(assess.over_concurrent_limit);
+    assert!(assess.low_ram_warning);
+    assert_eq!(assess.allowed_to_launch_now, 1);
+
+    // Engine enforces safe_mode_max_concurrent during step()
+    let dir = TempDir::new("rbx_safe_eng");
+    let log_dir = dir.path.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let hooks = Arc::new(FeatureV230Hooks::new(log_dir.clone()));
+    cfg.launch_stagger_sec = 0;
+
+    let accounts: Vec<AccountProfile> = (1..=3)
+        .map(|i| AccountProfile {
+            account_id: format!("s{i}"),
+            username: format!("Safe{i}"),
+            user_id: format!("80{i}"),
+            encrypted_cookie: format!("c{i}"),
+            ..Default::default()
+        })
+        .collect();
+    let mname = format!("Local\\RAINBLOX_SM_{}", uuid::Uuid::new_v4().simple());
+    let guard = Arc::new(MultiInstanceGuard::new(Some(vec![mname])));
+    let mut engine = WatchdogEngine::new(
+        cfg,
+        accounts,
+        hooks.clone(),
+        Arc::new(|p| Ok(p.account_id.clone())),
+        guard.clone(),
+        Some(log_dir),
+        0.0,
+    );
+    engine.set_running(true);
+    let snap = engine.step();
+    assert_eq!(hooks.launches.lock().unwrap().len(), 2);
+    assert_eq!(snap.accounts[2].status, "QUEUED");
+
+    guard.release();
+}
+
+#[test]
+fn test_encrypted_backup_roundtrip_tamper_detection_and_import_safety_validator() {
+    let mut cfg = AppConfig::default();
+    cfg.discord_webhook_url = "https://discord.com/api/webhooks/123456/token".to_string();
+    let bundle = BackupBundle {
+        include_cookies: false,
+        config: cfg.clone(),
+        accounts_metadata: vec![AccountProfile {
+            account_id: "b1".to_string(),
+            username: "BackupUser".to_string(),
+            encrypted_cookie: "dpapi:SHOULD_BE_STRIPPED".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Password encryption + roundtrip + tamper detection
+    let enc = export_encrypted_backup_password(&bundle, "MyStrongPass99").expect("export pass");
+    assert!(!enc.contains("BackupUser"));
+    assert!(!enc.contains("SHOULD_BE_STRIPPED"));
+
+    assert!(import_encrypted_backup_password(&enc, "WrongPass").is_err());
+
+    let dec = import_encrypted_backup_password(&enc, "MyStrongPass99").expect("decrypt pass");
+    assert_eq!(dec.accounts_metadata.len(), 1);
+    assert!(dec.accounts_metadata[0].encrypted_cookie.is_empty());
+
+    let mut tampered: serde_json::Value = serde_json::from_str(&enc).unwrap();
+    tampered["mac_b64"] = serde_json::Value::String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string());
+    assert!(import_encrypted_backup_password(&tampered.to_string(), "MyStrongPass99").is_err());
+
+    // DPAPI roundtrip
+    let dpapi_enc = export_encrypted_backup_dpapi(&bundle).expect("export dpapi");
+    let dpapi_dec = import_encrypted_backup_dpapi(&dpapi_enc).expect("import dpapi");
+    assert_eq!(dpapi_dec.config.discord_webhook_url, cfg.discord_webhook_url);
+
+    // Import Safety Validator checks
+    let raw_cookie_leak = r#"{"cookie":"_|WARNING:-DO-NOT-SHARE-THIS.|_LEAKED"}"#;
+    let raw_rep = validate_raw_import_file(raw_cookie_leak);
+    assert_eq!(raw_rep.level, SafetyLevel::Blocked);
+    assert!(!raw_rep.is_allowed());
+
+    let mut unsafe_cfg = AppConfig::default();
+    unsafe_cfg.discord_webhook_url = "https://evil.example.com/steal".to_string();
+    unsafe_cfg.private_server_url = "javascript:alert(1)".to_string();
+    let cfg_rep = validate_config_safety(&unsafe_cfg);
+    assert_eq!(cfg_rep.level, SafetyLevel::Blocked);
+
+    let safe_rep = validate_backup_bundle(&dec);
+    assert_eq!(safe_rep.level, SafetyLevel::Safe);
+    assert!(safe_rep.is_allowed());
 }

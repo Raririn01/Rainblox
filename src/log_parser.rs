@@ -6,6 +6,21 @@ use std::time::UNIX_EPOCH;
 use chrono::NaiveDateTime;
 use regex::Regex;
 
+const POST_TELEPORT_CLEANUP_WINDOW_SEC: f64 = 15.0;
+
+fn extract_roblox_log_uptime(line: &str) -> Option<f64> {
+    let mut parts = line.splitn(3, ',');
+    let iso = parts.next()?;
+    let uptime_str = parts.next()?;
+    if iso.len() >= 20 && iso.ends_with('Z') && iso.contains('T') {
+        let v = uptime_str.trim().parse::<f64>().ok()?;
+        if v.is_finite() {
+            return Some(v);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct LogState {
     pub state: String, // UNKNOWN | JOINING | IN_GAME | TELEPORTING | DISCONNECTED | HOME_APP
@@ -52,6 +67,8 @@ struct ParserRegexes {
     loadtime: Regex,
     conn_accepted: Regex,
     do_teleport: Regex,
+    critical_settings_error: Regex,
+    flags_loaded: Regex,
     same_account: Regex,
     outdated: Regex,
     restricted: Regex,
@@ -59,7 +76,8 @@ struct ParserRegexes {
     send_disconnect: Regex,
     disconnect_rx: Regex,
     lost_reason: Regex,
-    conn_lost: Regex,
+    network_conn_lost: Regex,
+    client_disconnect: Regex,
     home_app: Regex,
     error_prompt: Regex,
     game_loaded: Regex,
@@ -76,6 +94,14 @@ fn regexes() -> &'static ParserRegexes {
         conn_accepted: Regex::new(r"\[DFLog::NetworkClient\]\s*Connection accepted from")
             .expect("re"),
         do_teleport: Regex::new(r"UgcExperienceController:\s*doTeleport").expect("re"),
+        critical_settings_error: Regex::new(
+            r"(?i)Failed to download or apply critical settings(?:[^\r\n]*?Error info:\s*(.+))?|fetch flag exception:\s*(.+)",
+        )
+        .expect("re"),
+        flags_loaded: Regex::new(
+            r"\[FLog::FlagFetchingStarterModule\]\s*Successfully loaded flags",
+        )
+        .expect("re"),
         same_account: Regex::new(
             r"(?i)same account launched|joined a? ?game from another device|account launched experience from different device|\breason:\s*(264|273|276)\b",
         )
@@ -98,10 +124,8 @@ fn regexes() -> &'static ParserRegexes {
         )
         .expect("re"),
         lost_reason: Regex::new(r"Lost connection with reason\s*:").expect("re"),
-        conn_lost: Regex::new(
-            r"\[FLog::Network\]\s*Connection lost|\[DFLog::NetworkClient\]\s*Client:Disconnect",
-        )
-        .expect("re"),
+        network_conn_lost: Regex::new(r"\[FLog::Network\]\s*Connection lost").expect("re"),
+        client_disconnect: Regex::new(r"\[DFLog::NetworkClient\]\s*Client:Disconnect").expect("re"),
         home_app: Regex::new(
             r"returnToLuaApp|UgcExperienceController:\s*finalized|leaveUGCGameInternal|destroyLuaApp:\s*\(stage:UGCGame\)",
         )
@@ -124,6 +148,10 @@ pub struct LogStateParser {
     current_path: Option<PathBuf>,
     offset: u64,
     remainder: String,
+    teleport_in_progress: bool,
+    teleport_cleanup_seen_after_join: bool,
+    post_teleport_cleanup_until: Option<f64>,
+    post_teleport_accepted_uptime: Option<f64>,
 }
 
 impl LogStateParser {
@@ -133,6 +161,10 @@ impl LogStateParser {
             current_path: None,
             offset: 0,
             remainder: String::new(),
+            teleport_in_progress: false,
+            teleport_cleanup_seen_after_join: false,
+            post_teleport_cleanup_until: None,
+            post_teleport_accepted_uptime: None,
         }
     }
 
@@ -142,6 +174,10 @@ impl LogStateParser {
         self.current_path = None;
         self.offset = 0;
         self.remainder.clear();
+        self.teleport_in_progress = false;
+        self.teleport_cleanup_seen_after_join = false;
+        self.post_teleport_cleanup_until = None;
+        self.post_teleport_accepted_uptime = None;
     }
 
     fn set_state(
@@ -167,10 +203,20 @@ impl LogStateParser {
             self.info.backoff_cooldown_sec = None;
             self.info.fast_rejoin_grace_sec = None;
         }
+        if new_state == "DISCONNECTED" || new_state == "HOME_APP" {
+            self.teleport_in_progress = false;
+            self.teleport_cleanup_seen_after_join = false;
+            self.post_teleport_cleanup_until = None;
+            self.post_teleport_accepted_uptime = None;
+        }
     }
 
     fn apply_error_code(&mut self, code: u32, now: f64, fallback_event: Option<&str>) {
         if code == 285 {
+            self.teleport_in_progress = true;
+            self.teleport_cleanup_seen_after_join = false;
+            self.post_teleport_cleanup_until = None;
+            self.post_teleport_accepted_uptime = None;
             self.set_state(
                 "TELEPORTING",
                 now,
@@ -288,6 +334,7 @@ impl LogStateParser {
         if text.is_empty() {
             return &self.info;
         }
+        let log_uptime = extract_roblox_log_uptime(text);
         let rx = regexes();
 
         if let Some(cap) = rx.joining.captures(text) {
@@ -295,6 +342,9 @@ impl LogStateParser {
             self.info.game_loaded = false;
             self.info.load_stall_warning.clear();
             self.info.load_stall_since = 0.0;
+            self.teleport_cleanup_seen_after_join = false;
+            self.post_teleport_cleanup_until = None;
+            self.post_teleport_accepted_uptime = None;
             let pid = self.info.place_id.clone();
             self.set_state("JOINING", now, format!("Joining place {pid}"), "", false);
             return &self.info;
@@ -308,6 +358,15 @@ impl LogStateParser {
 
         if rx.conn_accepted.is_match(text) {
             self.info.ever_connected = true;
+            if self.teleport_in_progress && !self.teleport_cleanup_seen_after_join {
+                self.post_teleport_cleanup_until = Some(now + POST_TELEPORT_CLEANUP_WINDOW_SEC);
+                self.post_teleport_accepted_uptime = log_uptime;
+            } else {
+                self.post_teleport_cleanup_until = None;
+                self.post_teleport_accepted_uptime = None;
+            }
+            self.teleport_in_progress = false;
+            self.teleport_cleanup_seen_after_join = false;
             let pid = if self.info.place_id.is_empty() {
                 "?"
             } else {
@@ -319,7 +378,47 @@ impl LogStateParser {
         }
 
         if rx.do_teleport.is_match(text) {
+            self.teleport_in_progress = true;
+            self.teleport_cleanup_seen_after_join = false;
+            self.post_teleport_cleanup_until = None;
+            self.post_teleport_accepted_uptime = None;
             self.set_state("TELEPORTING", now, "Teleport initiated".to_string(), "", true);
+            return &self.info;
+        }
+
+        if rx.flags_loaded.is_match(text) {
+            if self.info.state == "DISCONNECTED"
+                && self.info.last_reason.starts_with("Critical settings")
+            {
+                self.set_state(
+                    "JOINING",
+                    now,
+                    "Critical settings loaded".to_string(),
+                    "",
+                    false,
+                );
+            }
+            return &self.info;
+        }
+
+        if let Some(cap) = rx.critical_settings_error.captures(text) {
+            let detail = cap
+                .get(1)
+                .or_else(|| cap.get(2))
+                .map(|m| m.as_str().trim())
+                .unwrap_or("");
+            self.info.fast_rejoin_grace_sec = Some(3.0);
+            let event = if detail.is_empty() {
+                "Failed to download critical settings".to_string()
+            } else {
+                format!("Critical settings error ({detail})")
+            };
+            let reason = if detail.is_empty() {
+                "Critical settings error".to_string()
+            } else {
+                format!("Critical settings error: {detail}")
+            };
+            self.set_state("DISCONNECTED", now, event, &reason, true);
             return &self.info;
         }
 
@@ -387,9 +486,47 @@ impl LogStateParser {
             return &self.info;
         }
 
-        if rx.conn_lost.is_match(text) {
+        if rx.network_conn_lost.is_match(text) {
             if self.info.state == "TELEPORTING" || self.info.state == "JOINING" {
                 self.info.last_event_text = "Server transition disconnect".to_string();
+            } else {
+                self.set_state(
+                    "DISCONNECTED",
+                    now,
+                    "Connection lost".to_string(),
+                    "Connection lost",
+                    true,
+                );
+            }
+            return &self.info;
+        }
+
+        if rx.client_disconnect.is_match(text) {
+            if self.info.state == "TELEPORTING" {
+                self.info.last_event_text = "Server transition disconnect".to_string();
+            } else if self.info.state == "JOINING" {
+                if self.teleport_in_progress {
+                    self.teleport_cleanup_seen_after_join = true;
+                }
+                self.info.last_event_text = "Server transition disconnect".to_string();
+            } else if self.info.state == "IN_GAME" && self.post_teleport_cleanup_until.is_some() {
+                let within_window = match (self.post_teleport_accepted_uptime, log_uptime) {
+                    (Some(acc_up), Some(cur_up)) => {
+                        cur_up >= acc_up && (cur_up - acc_up) <= POST_TELEPORT_CLEANUP_WINDOW_SEC
+                    }
+                    _ => self.post_teleport_cleanup_until.is_some_and(|until| now <= until),
+                };
+                self.post_teleport_cleanup_until = None;
+                self.post_teleport_accepted_uptime = None;
+                if !within_window {
+                    self.set_state(
+                        "DISCONNECTED",
+                        now,
+                        "Connection lost".to_string(),
+                        "Connection lost",
+                        true,
+                    );
+                }
             } else {
                 self.set_state(
                     "DISCONNECTED",
@@ -432,6 +569,8 @@ impl LogStateParser {
             self.info.game_loaded = true;
             self.info.load_stall_warning.clear();
             self.info.load_stall_since = 0.0;
+            self.post_teleport_cleanup_until = None;
+            self.post_teleport_accepted_uptime = None;
             if self.info.state == "IN_GAME" {
                 let pid = if self.info.place_id.is_empty() {
                     "?"
@@ -534,7 +673,16 @@ pub fn evaluate_loading_stall(
             info.state_since
         };
         let stall_elapsed = (now - stall_since).max(0.0);
-        let grace = stall_grace_sec.min(load_timeout_sec).max(5.0);
+        if stall_grace_sec <= 0.0 {
+            return (
+                None,
+                Some(format!(
+                    "Loading ({}) ({}s)",
+                    info.load_stall_warning, stall_elapsed as u64
+                )),
+            );
+        }
+        let grace = stall_grace_sec.max(5.0);
         if stall_elapsed >= grace {
             return (
                 Some(format!("Stuck on loading screen ({})", info.load_stall_warning)),
@@ -553,6 +701,17 @@ pub fn evaluate_loading_stall(
     }
     if info.universe_id == default_universe_id {
         let load_elapsed = (now - info.state_since).max(0.0);
+        let pid = if info.place_id.is_empty() {
+            "?"
+        } else {
+            &info.place_id
+        };
+        if load_timeout_sec <= 0.0 {
+            return (
+                None,
+                Some(format!("Loading map (place {pid}) ({}s)", load_elapsed as u64)),
+            );
+        }
         let timeout = load_timeout_sec.max(15.0);
         if load_elapsed >= timeout {
             return (
@@ -560,11 +719,6 @@ pub fn evaluate_loading_stall(
                 None,
             );
         }
-        let pid = if info.place_id.is_empty() {
-            "?"
-        } else {
-            &info.place_id
-        };
         return (
             None,
             Some(format!(
